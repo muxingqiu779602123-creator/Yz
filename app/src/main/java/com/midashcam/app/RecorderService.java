@@ -24,7 +24,12 @@ public class RecorderService extends Service {
     private CameraDevice camera;
     private CameraCaptureSession session;
     private MediaRecorder recorder;
-    private LivePreview preview;
+    private static volatile RecorderService instance;
+    private Surface previewSurface;
+    private CaptureRequest.Builder request;
+    private boolean previewTarget;
+    static volatile boolean previewOn=false;
+    static void previewChanged(){RecorderService x=instance;if(x!=null&&x.h!=null)x.h.post(x::updatePreviewTarget);}
     private PowerManager.WakeLock wake;
     private File dir, current, pending, previous;
     private boolean running, recording, protectCurrent, protectPending, audio;
@@ -33,7 +38,7 @@ public class RecorderService extends Service {
     private static final int NOTIF=42;
     private static final String CHANNEL="ride_recording";
     @Override public void onCreate() {
-        super.onCreate(); thread=new HandlerThread("ride-camera"); thread.start(); h=new Handler(thread.getLooper());
+        super.onCreate(); instance=this; thread=new HandlerThread("ride-camera"); thread.start(); h=new Handler(thread.getLooper());
         NotificationManager nm=getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL,"骑行录像",NotificationManager.IMPORTANCE_LOW));
     }
@@ -82,8 +87,8 @@ public class RecorderService extends Service {
             if(!Clips.reserve(dir,cap,segmentBytes+16*1024*1024L)) throw new IOException("空间不足；请导出或删除旧锁定视频");
             Integer sensor=cc.get(CameraCharacteristics.SENSOR_ORIENTATION); int orientation=((sensor==null?90:sensor)-rotation+360)%360;
             prepare(orientation);
-            try { preview=LivePreview.create(map,sensor==null?90:sensor); } catch(RuntimeException ignored){ preview=null; }
-            if(preview==null) LivePreview.state="设备取景输出不可用，尝试仅录像";
+            try { previewSurface=LivePreview.configure(map,sensor==null?90:sensor,rotation); } catch(RuntimeException ignored){ previewSurface=null; }
+            if(previewSurface==null) LivePreview.state="设备取景输出不可用，尝试仅录像";
             final Range<Integer>[] ranges=cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
             cm.openCamera(chosen,new CameraDevice.StateCallback(){
                 @Override public void onOpened(CameraDevice c){ if(!running){c.close();return;}camera=c;configure(ranges); }
@@ -112,23 +117,39 @@ public class RecorderService extends Service {
             Surface target=recorder.getSurface(); CaptureRequest.Builder b=camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD); b.addTarget(target);
             if(ranges!=null) for(Range<Integer> r:ranges) if(r.getLower()==30&&r.getUpper()==30){b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,r);break;}
             ArrayList<Surface> outputs=new ArrayList<>(); outputs.add(target);
-            final LivePreview configuredPreview=preview;
-            if(configuredPreview!=null){Surface ps=configuredPreview.surface();outputs.add(ps);b.addTarget(ps);}
+            final Surface configuredPreview=previewSurface;
+            previewTarget=false;
+            if(configuredPreview!=null){outputs.add(configuredPreview);if(LivePreview.showing()){b.addTarget(configuredPreview);previewTarget=true;}}
             camera.createCaptureSession(outputs,new CameraCaptureSession.StateCallback(){
                 @Override public void onConfigured(CameraCaptureSession s){
-                    if(!running){s.close();return;} session=s;
-                    try{s.setRepeatingRequest(b.build(),null,h);recorder.start();recording=true;startedAt=SystemClock.elapsedRealtime();update("录像中 · "+height+"p / 30fps目标");h.postDelayed(monitor,5000);}catch(Exception e){finishAll("录制失败："+e.getMessage());}
+                    if(!running){s.close();return;} session=s;request=b;
+                    try{s.setRepeatingRequest(b.build(),null,h);recorder.start();recording=true;startedAt=SystemClock.elapsedRealtime();previewOn=previewTarget;updatePreviewTarget();update("录像中 · "+height+"p / 30fps目标");h.postDelayed(monitor,5000);}catch(Exception e){finishAll("录制失败："+e.getMessage());}
                 }
                 @Override public void onConfigureFailed(CameraCaptureSession s){
                     s.close();if(!running)return;
-                    if(configuredPreview!=null&&preview==configuredPreview){
-                        preview.close();preview=null;LivePreview.state="双路取景不兼容，已切换为仅录像";configure(ranges);
+                    if(configuredPreview!=null&&previewSurface==configuredPreview){
+                        previewSurface=null;previewOn=false;LivePreview.state="双路取景不兼容，已切换为仅录像";configure(ranges);
                     }else finishAll("相机录像配置失败");
                 }
             },h);
         }catch(Exception e){
-            if(preview!=null&&!recording){preview.close();preview=null;LivePreview.state="双路取景不兼容，已切换为仅录像";configure(ranges);}
+            if(previewSurface!=null&&!recording){previewSurface=null;previewOn=false;LivePreview.state="双路取景不兼容，已切换为仅录像";configure(ranges);}
             else finishAll("相机配置失败："+e.getMessage());
+        }
+    }
+    private void updatePreviewTarget(){
+        if(!running||!recording||session==null||request==null||previewSurface==null)return;
+        boolean want=LivePreview.showing();
+        if(want==previewTarget)return;
+        try{
+            if(want)request.addTarget(previewSurface);else request.removeTarget(previewSurface);
+            session.setRepeatingRequest(request.build(),null,h);
+            previewTarget=want;previewOn=want;
+        }catch(Exception e){
+            previewOn=false;LivePreview.state="取景切换失败；请检查录像状态";
+            // Prefer preserving the encoder target even if the preview is unavailable.
+            try{request.removeTarget(previewSurface);session.setRepeatingRequest(request.build(),null,h);previewTarget=false;}
+            catch(Exception fatal){finishAll("相机输出切换失败，录像已停止");}
         }
     }
     private final Runnable monitor=new Runnable(){public void run(){if(!running||!recording)return; if(!Clips.reserve(dir,cap,16*1024*1024L)){finishAll("录像空间不足，已停止以保护文件");return;}h.postDelayed(this,5000);}};
@@ -158,13 +179,13 @@ public class RecorderService extends Service {
         if(recorder!=null){if(recording){try{recorder.stop();valid=true;}catch(Exception ignored){}}try{recorder.release();}catch(Exception ignored){}recorder=null;}
         if(session!=null){try{session.close();}catch(Exception ignored){}session=null;}
         if(camera!=null){try{camera.close();}catch(Exception ignored){}camera=null;}
-        if(preview!=null){preview.close();preview=null;} LivePreview.frame=null;LivePreview.state="开始录像后显示实时画面";
+        request=null;previewSurface=null;previewTarget=false;previewOn=false;LivePreview.state="开始录像后显示实时画面";
         if(valid){if(Clips.finish(current,protectCurrent)!=null)count++;else message+="；最后片段未通过视频校验，保留原始文件";if(pending!=null&&pending.length()>0){if(Clips.finish(pending,protectPending)!=null)count++;}else if(pending!=null)pending.delete();}
         else { if(current!=null&&current.length()==0)current.delete();if(pending!=null&&pending.length()==0)pending.delete();if(recording)message+="；最后片段可能损坏，保留.part"; }
         current=null;pending=null;previous=null;recording=false;protectCurrent=false;protectPending=false;
         if(wake!=null&&wake.isHeld())wake.release();wake=null;startedAt=0;status=message;active=false;
         stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
     }
-    @Override public void onDestroy(){if(h!=null){h.post(()->{if(running||active)finishAll("录像服务已结束");thread.quitSafely();});}super.onDestroy();}
+    @Override public void onDestroy(){if(instance==this)instance=null;if(h!=null){h.post(()->{if(running||active)finishAll("录像服务已结束");thread.quitSafely();});}super.onDestroy();}
     @Override public IBinder onBind(Intent i){return null;}
 }

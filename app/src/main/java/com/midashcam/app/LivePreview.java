@@ -1,113 +1,69 @@
 package com.midashcam.app;
-
-import android.graphics.Bitmap;
-import android.graphics.ImageFormat;
+import android.graphics.SurfaceTexture;
 import android.graphics.Matrix;
 import android.hardware.camera2.params.StreamConfigurationMap;
-import android.media.Image;
-import android.media.ImageReader;
-import android.os.Handler;
-import android.os.HandlerThread;
-import android.os.SystemClock;
 import android.util.Size;
 import android.view.Surface;
-import java.nio.ByteBuffer;
+import android.view.TextureView;
 
-/** Independent camera preview output: always drain images, render only while UI is visible. */
-final class LivePreview {
-    static final class Frame {
-        final Bitmap bitmap;
-        final long timestamp;
-        Frame(Bitmap b,long t){bitmap=b;timestamp=t;}
-    }
-    static volatile boolean visible;
-    static volatile int displayDegrees;
-    static volatile Frame frame;
+/** One retained preview texture. The camera targets it only when the UI is displaying it. */
+final class LivePreview implements TextureView.SurfaceTextureListener {
+    private static SurfaceTexture retained;
+    private static Surface output;
+    private static volatile boolean visible;
+    private static volatile int sensor=90,display=90,bufferW=1280,bufferH=720;
+    private static volatile boolean ready;
     static volatile String state="开始录像后显示实时画面";
-    private final HandlerThread worker;
-    private final ImageReader reader;
-    private final int sensorDegrees;
-    private volatile boolean closed;
-    private long last;
-    private int[] pixels;
-    private LivePreview(Size size,int sensor) {
-        sensorDegrees=sensor;
-        worker=new HandlerThread("ride-preview");worker.start();
-        ImageReader r=null;
-        try {
-            r=ImageReader.newInstance(size.getWidth(),size.getHeight(),ImageFormat.YUV_420_888,3);
-            reader=r;
-            reader.setOnImageAvailableListener(this::consume,new Handler(worker.getLooper()));
-        } catch(RuntimeException e) {
-            if(r!=null)r.close();
-            worker.quitSafely();
-            throw e;
-        }
-    }
-    static LivePreview create(StreamConfigurationMap map,int sensor) {
-        Size[] sizes=map.getOutputSizes(ImageFormat.YUV_420_888);
-        Size best=null; double score=Double.MAX_VALUE;
-        if(sizes!=null) for(Size s:sizes){
-            int w=s.getWidth(),h=s.getHeight();
-            if(w<2||h<2||w>1280||h>720)continue;
-            double aspect=Math.abs((double)w/h-16.0/9.0);
-            double distance=Math.abs(Math.log((double)w*h/(640*360)));
-            double rank=aspect*8+distance;
-            if(rank<score){score=rank;best=s;}
+    private final TextureView view;
+    private final Runnable changed;
+    private boolean attached;
+    LivePreview(TextureView v,Runnable changed){view=v;this.changed=changed;v.setSurfaceTextureListener(this);if(v.isAvailable())onSurfaceTextureAvailable(v.getSurfaceTexture(),v.getWidth(),v.getHeight());}
+    static synchronized Surface output(){return output;}
+    static boolean ready(){return ready;}
+    static boolean showing(){return visible&&ready;}
+    static void visibility(boolean yes){visible=yes;RecorderService.previewChanged();}
+    static synchronized Surface configure(StreamConfigurationMap map,int sensorDegrees,int rotation){
+        sensor=sensorDegrees;display=rotation;
+        if(retained==null||output==null)return null;
+        Size[] sizes=map.getOutputSizes(SurfaceTexture.class);
+        Size best=null;double score=Double.MAX_VALUE;
+        if(sizes!=null)for(Size z:sizes){
+            if(z.getWidth()>1920||z.getHeight()>1080||z.getWidth()<320||z.getHeight()<180)continue;
+            double rank=8*Math.abs(z.getWidth()/(double)z.getHeight()-16.0/9.0)+Math.abs(Math.log((double)z.getWidth()*z.getHeight()/(1280*720)));
+            if(rank<score){score=rank;best=z;}
         }
         if(best==null)return null;
-        frame=null;state="正在建立实时取景";
-        return new LivePreview(best,sensor);
+        bufferW=best.getWidth();bufferH=best.getHeight();retained.setDefaultBufferSize(bufferW,bufferH);
+        return output;
     }
-    Surface surface(){return reader.getSurface();}
-    private static int clamp(int v){return Math.max(0,Math.min(255,v));}
-    private void consume(ImageReader r){
-        Image im=null;
-        try {
-            im=r.acquireLatestImage();
-            if(im==null||closed||!visible)return;
-            long now=SystemClock.elapsedRealtime();
-            if(now-last<95)return; // limit UI conversion to approximately 10 fps
-            last=now;
-            Image.Plane[] p=im.getPlanes();
-            if(p.length<3)return;
-            int iw=im.getWidth(),ih=im.getHeight();
-            int step=iw>800?2:1;
-            int w=iw/step,h=ih/step;
-            if(pixels==null||pixels.length!=w*h)pixels=new int[w*h];
-            ByteBuffer y=p[0].getBuffer(),u=p[1].getBuffer(),v=p[2].getBuffer();
-            int y0=y.position(),u0=u.position(),v0=v.position();
-            int yr=p[0].getRowStride(),ur=p[1].getRowStride(),vr=p[2].getRowStride();
-            int yp=p[0].getPixelStride(),up=p[1].getPixelStride(),vp=p[2].getPixelStride();
-            for(int j=0;j<h;j++){
-                int sy=j*step,yi=y0+sy*yr,ui=u0+(sy/2)*ur,vi=v0+(sy/2)*vr;
-                for(int i=0;i<w;i++){
-                    int sx=i*step;
-                    int yy=Math.max(0,(y.get(yi+sx*yp)&255)-16);
-                    int uu=(u.get(ui+(sx/2)*up)&255)-128;
-                    int vv=(v.get(vi+(sx/2)*vp)&255)-128;
-                    int rr=clamp((298*yy+409*vv+128)>>8);
-                    int gg=clamp((298*yy-100*uu-208*vv+128)>>8);
-                    int bb=clamp((298*yy+516*uu+128)>>8);
-                    pixels[j*w+i]=0xff000000|(rr<<16)|(gg<<8)|bb;
-                }
+    void orientation(int degrees){display=degrees;fit();}
+    private void fit(){
+        int vw=view.getWidth(),vh=view.getHeight();if(vw<=0||vh<=0)return;
+        int rot=(sensor-display+360)%360;boolean turn=rot==90||rot==270;
+        float iw=turn?bufferH:bufferW,ih=turn?bufferW:bufferH;
+        float scale=Math.max(vw/iw,vh/ih);
+        Matrix mat=new Matrix();mat.setScale(bufferW*scale/vw,bufferH*scale/vh,vw/2f,vh/2f);
+        // Locked landscape normally has 0 or 180 degrees of relative sensor rotation.
+        if(turn){
+            mat.reset();mat.setScale(bufferW*scale/vw,bufferH*scale/vh,vw/2f,vh/2f);
+            mat.postRotate(rot,vw/2f,vh/2f);
+        } else if(rot!=0)mat.postRotate(rot,vw/2f,vh/2f);
+        view.setTransform(mat);
+    }
+    @Override public void onSurfaceTextureAvailable(SurfaceTexture texture,int w,int h){
+        synchronized(LivePreview.class){
+            if(retained==null){retained=texture;retained.setDefaultBufferSize(bufferW,bufferH);output=new Surface(retained);}
+            else if(retained!=texture){
+                try{view.setSurfaceTexture(retained);}catch(RuntimeException e){ready=false;attached=false;state="取景窗口恢复失败；录像可继续";changed.run();return;}
             }
-            Bitmap bm=Bitmap.createBitmap(pixels,w,h,Bitmap.Config.ARGB_8888);
-            int degrees=(sensorDegrees-displayDegrees+360)%360;
-            if(degrees!=0){
-                Matrix m=new Matrix();m.postRotate(degrees);
-                Bitmap rotated=Bitmap.createBitmap(bm,0,0,w,h,m,true);
-                if(rotated!=bm)bm.recycle();
-                bm=rotated;
-            }
-            if(!closed&&visible){frame=new Frame(bm,now);state="实时取景";}
-            else bm.recycle();
-        }catch(RuntimeException e){if(!closed)state="取景暂不可用，录像状态见下方";}
-        finally{if(im!=null)try{im.close();}catch(RuntimeException ignored){}}
+            ready=true;attached=true;
+        }
+        fit();RecorderService.previewChanged();changed.run();
     }
-    void close(){
-        closed=true;frame=null;
-        try{reader.setOnImageAvailableListener(null,null);reader.close();}catch(RuntimeException ignored){}
-        worker.quitSafely();
+    @Override public void onSurfaceTextureSizeChanged(SurfaceTexture t,int w,int h){fit();}
+    @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture t){
+        synchronized(LivePreview.class){if(t==retained&&attached){ready=false;attached=false;visible=false;RecorderService.previewChanged();changed.run();return false;}}
+        return true;
     }
+    @Override public void onSurfaceTextureUpdated(SurfaceTexture t){}
 }

@@ -1,102 +1,129 @@
 package com.midashcam.app;
-
 import android.content.Context;
-import android.graphics.Matrix;
-import android.graphics.SurfaceTexture;
 import android.media.MediaPlayer;
 import android.net.Uri;
-import android.os.Handler;
-import android.os.Looper;
+import android.os.*;
 import android.view.*;
 import android.widget.*;
 import java.io.*;
 import java.util.Locale;
 
-/** In-page local MP4 player with a dedicated decoding surface and explicit file descriptor. */
-final class ReplayPanel extends LinearLayout implements TextureView.SurfaceTextureListener {
+/** SurfaceView playback, media operations isolated from the UI thread. */
+final class ReplayPanel extends FrameLayout implements SurfaceHolder.Callback {
     private final Handler ui=new Handler(Looper.getMainLooper());
-    private final TextureView video;
+    private final HandlerThread worker=new HandlerThread("ride-playback");
+    private final Handler media;
+    private final SurfaceView video;
+    private final LinearLayout controls;
     private final TextView heading,info,time;
     private final SeekBar seek;
     private final Button toggle,back,forward;
     private final Runnable onClose;
-    private final Runnable onNext,onPrevious;
-    private MediaPlayer mp;
-    private Surface surface;
-    private File file;
-    private Uri uri;
-    private boolean prepared,dragging,closed=true;
-    private int retries,videoW,videoH;
-    private final Runnable progress=new Runnable(){public void run(){
+    private MediaPlayer mp; // media thread only
+    private volatile boolean closed=true,prepared,dragging;
+    private volatile int generation,duration,position,videoW,videoH;
+    private volatile boolean playing;
+    private File file;private Uri uri;
+    private Surface output;
+    private int surfaceVersion;
+    private final Runnable pulse=new Runnable(){public void run(){
         if(closed)return;
-        if(prepared&&mp!=null&&!dragging)try{int at=mp.getCurrentPosition();seek.setProgress(at);time.setText(format(at)+" / "+format(mp.getDuration()));}catch(IllegalStateException ignored){}
-        ui.postDelayed(this,250);
+        int id=generation;
+        media.post(()->{if(id==generation&&mp!=null&&prepared)try{position=mp.getCurrentPosition();playing=mp.isPlaying();}catch(RuntimeException ignored){}});
+        if(!dragging){seek.setProgress(Math.min(position,Math.max(duration,1)));time.setText(format(position)+" / "+format(duration));}
+        ui.postDelayed(this,500);
     }};
     private int dp(int n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
-    private Button button(String x){Button b=new Button(getContext());b.setText(x);b.setAllCaps(false);b.setMinHeight(dp(40));b.setMinimumHeight(dp(40));b.setTextSize(13);return b;}
-    private TextView label(String x,int size){TextView t=new TextView(getContext());t.setText(x);t.setTextColor(0xfff1f6f5);t.setTextSize(size);t.setPadding(dp(6),dp(3),dp(6),dp(3));return t;}
+    private Button button(String x){Button b=new Button(getContext());b.setText(x);b.setAllCaps(false);b.setMinHeight(dp(38));b.setMinimumHeight(dp(38));b.setTextSize(12);b.setTextColor(0xfff1f6f5);b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xff263b39));return b;}
+    private TextView label(String x,int size){TextView t=new TextView(getContext());t.setText(x);t.setTextColor(0xfff1f6f5);t.setTextSize(size);t.setPadding(dp(4),dp(2),dp(4),dp(2));return t;}
     ReplayPanel(Context context,Runnable close,Runnable previous,Runnable next){
-        super(context);onClose=close;onPrevious=previous;onNext=next;setOrientation(VERTICAL);setBackgroundColor(0xff060808);
-        LinearLayout top=new LinearLayout(context);top.setOrientation(HORIZONTAL);heading=label("录像回看",13);heading.setMaxLines(2);top.addView(heading,new LayoutParams(0,-2,1));Button live=button("返回取景");top.addView(live);live.setOnClickListener(v->onClose.run());addView(top);
-        video=new TextureView(context);video.setSurfaceTextureListener(this);addView(video,new LayoutParams(-1,0,1));
-        info=label("",12);addView(info);time=label("00:00 / 00:00",13);addView(time);
-        seek=new SeekBar(context);seek.setMax(1);addView(seek,new LayoutParams(-1,-2));
-        LinearLayout buttons=new LinearLayout(context);buttons.setOrientation(HORIZONTAL);
-        back=button("上一段");toggle=button("播放");forward=button("下一段");
-        buttons.addView(back,new LayoutParams(0,-2,1));buttons.addView(toggle,new LayoutParams(0,-2,1));buttons.addView(forward,new LayoutParams(0,-2,1));addView(buttons);
-        back.setOnClickListener(v->onPrevious.run());forward.setOnClickListener(v->onNext.run());
-        toggle.setOnClickListener(v->{if(mp==null||!prepared){if(!closed){retries=0;openDecoder();}return;}try{if(mp.isPlaying()){mp.pause();toggle.setText("播放");}else{if(mp.getCurrentPosition()>=mp.getDuration()-100)mp.seekTo(0);mp.start();toggle.setText("暂停");}}catch(IllegalStateException e){error("播放状态异常，可重试");}});
+        super(context);onClose=close;worker.start();media=new Handler(worker.getLooper());setBackgroundColor(0xff050707);
+        video=new SurfaceView(context);video.getHolder().addCallback(this);
+        addView(video,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
+        controls=new LinearLayout(context);controls.setOrientation(LinearLayout.VERTICAL);
+        heading=label("录像回看",12);heading.setMaxLines(2);controls.addView(heading);
+        info=label("",11);info.setMaxLines(3);controls.addView(info);
+        time=label("00:00 / 00:00",12);controls.addView(time);
+        seek=new SeekBar(context);seek.setMax(1);controls.addView(seek,new LinearLayout.LayoutParams(-1,dp(34)));
+        toggle=button("暂停");controls.addView(toggle);
+        LinearLayout row=new LinearLayout(context);back=button("上一段");forward=button("下一段");row.addView(back,new LinearLayout.LayoutParams(0,-2,1));row.addView(forward,new LinearLayout.LayoutParams(0,-2,1));controls.addView(row);
+        Button live=button("返回取景");controls.addView(live);live.setOnClickListener(v->onClose.run());
+        back.setOnClickListener(v->previous.run());forward.setOnClickListener(v->next.run());
+        toggle.setOnClickListener(v->{
+            int id=generation;
+            if(!prepared){openDecoder();return;}
+            media.post(()->{if(id!=generation||mp==null||!prepared)return;try{
+                if(mp.isPlaying()){mp.pause();playing=false;}else{if(mp.getCurrentPosition()>=mp.getDuration()-100)mp.seekTo(0,MediaPlayer.SEEK_PREVIOUS_SYNC);mp.start();playing=true;}
+                ui.post(()->{if(id==generation)toggle.setText(playing?"暂停":"播放");});
+            }catch(RuntimeException e){postError(id,"播放失败，可重试");}});
+        });
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
             public void onStartTrackingTouch(SeekBar s){dragging=true;}
-            public void onProgressChanged(SeekBar s,int p,boolean user){if(user&&prepared&&mp!=null)try{time.setText(format(p)+" / "+format(mp.getDuration()));}catch(IllegalStateException ignored){}}
-            public void onStopTrackingTouch(SeekBar s){if(prepared&&mp!=null)try{mp.seekTo(s.getProgress(),MediaPlayer.SEEK_CLOSEST);}catch(IllegalStateException ignored){}dragging=false;}
+            public void onProgressChanged(SeekBar s,int p,boolean user){if(user)time.setText(format(p)+" / "+format(duration));}
+            public void onStopTrackingTouch(SeekBar s){
+                int p=s.getProgress(),id=generation;position=p;
+                media.post(()->{if(id==generation&&mp!=null&&prepared)try{mp.seekTo(p,MediaPlayer.SEEK_CLOSEST_SYNC);}catch(RuntimeException ignored){}});
+                dragging=false;
+            }
         });
-        setVisibility(GONE);
+        setVisibility(GONE);controls.setVisibility(GONE);
     }
+    View controls(){return controls;}
     static String format(int ms){int t=Math.max(ms,0)/1000;return String.format(Locale.US,"%02d:%02d",t/60,t%60);}
     boolean showing(){return !closed;}
     File current(){return file;}
     void open(File f){start(f,null,f.getName());}
-    void open(Uri u){start(null,u,"从系统文件打开的视频");}
+    void open(Uri u){start(null,u,"系统视频");}
     private void start(File f,Uri u,String title){
-        close();file=f;uri=u;closed=false;retries=0;Clips.setBusy(f);heading.setText(title);
-        setVisibility(VISIBLE);back.setEnabled(f!=null);forward.setEnabled(f!=null);info.setText("正在读取已保存的视频…");
-        time.setText("00:00 / 00:00");seek.setProgress(0);seek.setEnabled(false);toggle.setText("读取中");toggle.setEnabled(false);
-        if(video.isAvailable()){if(surface==null)surface=new Surface(video.getSurfaceTexture());openDecoder();}
-        ui.post(progress);
+        close();file=f;uri=u;closed=false;Clips.setBusy(f);heading.setText(title);
+        info.setText("读取已保存的视频…");time.setText("00:00 / 00:00");seek.setProgress(0);seek.setEnabled(false);
+        toggle.setText("读取中");toggle.setEnabled(false);back.setEnabled(f!=null);forward.setEnabled(f!=null);
+        setVisibility(VISIBLE);controls.setVisibility(VISIBLE);if(output!=null&&output.isValid())openDecoder();ui.post(pulse);
     }
     private void openDecoder(){
-        if(closed||surface==null||!surface.isValid())return;
-        releaseDecoder();prepared=false;seek.setEnabled(false);toggle.setText("读取中");toggle.setEnabled(false);
-        try{
-            MediaPlayer p=new MediaPlayer();mp=p;
-            if(file!=null){try(FileInputStream input=new FileInputStream(file)){p.setDataSource(input.getFD());}}
-            else p.setDataSource(getContext(),uri);
-            p.setSurface(surface);p.setScreenOnWhilePlaying(false);
-            p.setOnVideoSizeChangedListener((q,vw,vh)->{if(q==mp){videoW=vw;videoH=vh;fit();}});
-            p.setOnPreparedListener(q->{if(closed||q!=mp)return;prepared=true;videoW=q.getVideoWidth();videoH=q.getVideoHeight();fit();int dur=q.getDuration();if(dur<=0||videoW<=0||videoH<=0){retryOrError("文件缺少有效视频或时长");return;}seek.setMax(dur);seek.setEnabled(true);toggle.setEnabled(true);info.setText("已保存视频 · "+videoW+"×"+videoH+" · "+format(dur));try{q.start();toggle.setText("暂停");}catch(IllegalStateException e){retryOrError("无法启动解码");}});
-            p.setOnCompletionListener(q->{if(q==mp){toggle.setText("重播");seek.setProgress(seek.getMax());time.setText(format(seek.getMax())+" / "+format(seek.getMax()));}});
-            p.setOnErrorListener((q,what,extra)->{if(q==mp)retryOrError("解码错误 "+what+" / "+extra);return true;});
-            p.prepareAsync();
-        }catch(Exception e){retryOrError("读取失败："+(e.getMessage()==null?e.getClass().getSimpleName():e.getMessage()));}
+        if(closed||output==null||!output.isValid())return;
+        int id=++generation;Surface target=output;File f=file;Uri u=uri;
+        prepared=false;playing=false;position=0;duration=0;toggle.setEnabled(false);seek.setEnabled(false);toggle.setText("读取中");
+        media.post(()->{
+            release();if(id!=generation||closed)return;
+            try{
+                MediaPlayer p=new MediaPlayer();mp=p;
+                if(f!=null){try(FileInputStream in=new FileInputStream(f)){p.setDataSource(in.getFD());}}else p.setDataSource(getContext(),u);
+                p.setSurface(target);p.setScreenOnWhilePlaying(false);
+                p.setOnVideoSizeChangedListener((q,x,y)->{if(id==generation&&q==mp){videoW=x;videoH=y;ui.post(()->{if(id==generation)fit();});}});
+                p.setOnPreparedListener(q->{if(id!=generation||q!=mp||closed)return;
+                    try{
+                        duration=q.getDuration();videoW=q.getVideoWidth();videoH=q.getVideoHeight();
+                        if(duration<=0)throw new IllegalStateException("没有有效视频时长");
+                        prepared=true;q.start();playing=true;
+                        ui.post(()->{if(id!=generation)return;fit();seek.setMax(duration);seek.setEnabled(true);toggle.setEnabled(true);toggle.setText("暂停");info.setText("已保存 · "+videoW+"×"+videoH);});
+                    }catch(RuntimeException e){postError(id,"无法启动视频解码");}
+                });
+                p.setOnCompletionListener(q->{if(id==generation&&q==mp){playing=false;position=duration;ui.post(()->{if(id==generation)toggle.setText("重播");});}});
+                p.setOnErrorListener((q,what,extra)->{if(q==mp&&id==generation)postError(id,"解码错误 "+what+" / "+extra);return true;});
+                p.prepareAsync();
+            }catch(Exception e){postError(id,"读取失败："+e.getClass().getSimpleName());}
+        });
     }
-    private void retryOrError(String msg){
-        releaseDecoder();if(closed)return;
-        if(retries++<2){info.setText("正在重试读取视频…");ui.postDelayed(()->{if(!closed&&mp==null)openDecoder();},700);}
-        else error(msg+"；请尝试其他片段或重新录像");
+    private void postError(int id,String msg){
+        if(id!=generation)return;release();prepared=false;playing=false;
+        ui.post(()->{if(id!=generation||closed)return;info.setText(msg+"；可重试或换片段");toggle.setText("重试");toggle.setEnabled(true);seek.setEnabled(false);});
     }
-    private void error(String msg){releaseDecoder();info.setText(msg);toggle.setEnabled(true);toggle.setText("重试");seek.setEnabled(false);}
     private void fit(){
-        if(videoW<=0||videoH<=0||video.getWidth()==0||video.getHeight()==0)return;
-        float vw=video.getWidth(),vh=video.getHeight(),scale=Math.min(vw/videoW,vh/videoH);
-        Matrix transform=new Matrix();transform.setScale(videoW*scale/vw,videoH*scale/vh,vw/2,vh/2);video.setTransform(transform);
+        if(videoW<=0||videoH<=0||getWidth()==0||getHeight()==0)return;
+        float scale=Math.min(getWidth()/(float)videoW,getHeight()/(float)videoH);
+        int vw=Math.max(1,Math.round(videoW*scale)),vh=Math.max(1,Math.round(videoH*scale));
+        FrameLayout.LayoutParams p=(FrameLayout.LayoutParams)video.getLayoutParams();
+        if(p.width!=vw||p.height!=vh){p.width=vw;p.height=vh;p.gravity=Gravity.CENTER;video.setLayoutParams(p);}
     }
-    private void releaseDecoder(){MediaPlayer p=mp;mp=null;prepared=false;if(p!=null){try{p.release();}catch(RuntimeException ignored){}}}
+    @Override protected void onSizeChanged(int w,int h,int ow,int oh){super.onSizeChanged(w,h,ow,oh);fit();}
+    private void release(){MediaPlayer p=mp;mp=null;if(p!=null)try{p.release();}catch(RuntimeException ignored){}}
     void close(){
-        closed=true;ui.removeCallbacksAndMessages(null);releaseDecoder();Clips.setBusy(null);file=null;uri=null;setVisibility(GONE);
+        closed=true;++generation;prepared=false;playing=false;dragging=false;ui.removeCallbacksAndMessages(null);media.post(this::release);
+        Clips.setBusy(null);file=null;uri=null;setVisibility(GONE);controls.setVisibility(GONE);
     }
-    @Override public void onSurfaceTextureAvailable(SurfaceTexture t,int width,int height){if(surface!=null)surface.release();surface=new Surface(t);if(!closed)openDecoder();}
-    @Override public void onSurfaceTextureSizeChanged(SurfaceTexture t,int width,int height){fit();}
-    @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture t){releaseDecoder();if(surface!=null)surface.release();surface=null;return true;}
-    @Override public void onSurfaceTextureUpdated(SurfaceTexture t){}
+    void dispose(){close();media.post(worker::quitSafely);}
+    @Override public void surfaceCreated(SurfaceHolder holder){output=holder.getSurface();if(!closed)openDecoder();}
+    @Override public void surfaceChanged(SurfaceHolder holder,int format,int w,int h){output=holder.getSurface();}
+    @Override public void surfaceDestroyed(SurfaceHolder holder){output=null;++generation;prepared=false;media.post(this::release);}
 }
