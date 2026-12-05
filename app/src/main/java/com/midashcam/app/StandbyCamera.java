@@ -15,13 +15,14 @@ final class StandbyCamera {
     private CameraDevice device;
     private CameraCaptureSession session;
     private boolean opening,closing,wanted;
+    private long retryAfter;
     private Runnable afterClose;
     boolean showing;
     String state="正在启动取景";
     StandbyCamera(Context c,Runnable changed){manager=c.getSystemService(CameraManager.class);this.changed=changed;}
     void start(int rotation){
         wanted=true;
-        if(opening||closing||device!=null||!LivePreview.ready())return;
+        if(opening||closing||device!=null||!LivePreview.ready()||SystemClock.elapsedRealtime()<retryAfter)return;
         try {
             String id=null;CameraCharacteristics cc=null;
             for(String x:manager.getCameraIdList()){
@@ -60,9 +61,9 @@ final class StandbyCamera {
                     if(!opening&&!closing&&device==null)closed();
                 }
             },ui);
-        }catch(Exception e){opening=false;state="无法取景，请检查相机权限";changed.run();closed();}
+        }catch(Exception e){opening=false;retryAfter=SystemClock.elapsedRealtime()+2500;state="无法取景，请检查相机权限";changed.run();closed();}
     }
-    private void fail(String msg){state=msg;showing=false;wanted=false;closeDevice();changed.run();}
+    private void fail(String msg){retryAfter=SystemClock.elapsedRealtime()+2500;state=msg;showing=false;wanted=false;closeDevice();changed.run();}
     void stop(Runnable done){
         wanted=false;showing=false;
         if(done!=null)afterClose=done;
