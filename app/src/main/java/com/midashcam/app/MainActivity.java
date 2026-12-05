@@ -38,7 +38,7 @@ public class MainActivity extends Activity {
         public void onDisplayRemoved(int id){}
         public void onDisplayChanged(int id){if(resumed&&id==getWindowManager().getDefaultDisplay().getDisplayId())updateOrientation();}
     };
-    private Spinner quality,minutes,quota;
+    private Spinner quality,minutes,quota,previewMode,previewCorrection;
     private CheckBox audio;
     private boolean requestedStart=false,exporting=false,resumed=false,railHidden=false;
     private ReplayPanel replay;
@@ -102,12 +102,17 @@ public class MainActivity extends Activity {
         place(recordControls,-2,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL,0,9);
         settingsPanel=stack();pad(settingsPanel);
         SharedPreferences p=getSharedPreferences("settings",MODE_PRIVATE);
+        settingsPanel.addView(text("取景比例（仅影响屏幕）",14,MUTED));
+        previewMode=spinner(new String[]{"等比例全屏（居中裁切）","完整原比例（允许黑边）"},Math.max(0,Math.min(1,p.getInt("previewMode",0))));settingsPanel.addView(previewMode);
+        settingsPanel.addView(text("取景方向微调（默认自动）",14,MUTED));
+        previewCorrection=spinner(new String[]{"自动 / 0°","顺时针 90°","180°","逆时针 90°"},Math.max(0,Math.min(3,p.getInt("previewCorrection",0))));settingsPanel.addView(previewCorrection);
+        live.presentation(previewMode.getSelectedItemPosition()==0,90*previewCorrection.getSelectedItemPosition());
         settingsPanel.addView(text("分辨率 / 目标帧率",14,MUTED));quality=spinner(new String[]{"720p / 30fps","1080p / 30fps"},p.getInt("quality",1));settingsPanel.addView(quality);
         settingsPanel.addView(text("循环切片（按码率估算）",14,MUTED));minutes=spinner(new String[]{"约 15 秒","约 30 秒","约 1 分钟","约 3 分钟","约 5 分钟"},Math.min(4,p.getInt("minutes",2)));settingsPanel.addView(minutes);
         settingsPanel.addView(text("录像空间上限（包含锁定文件）",14,MUTED));quota=spinner(new String[]{"5 GiB","10 GiB","20 GiB","40 GiB"},p.getInt("quota",1));settingsPanel.addView(quota);
         audio=new CheckBox(this);audio.setText("同时录制麦克风声音");audio.setChecked(p.getBoolean("audio",false));settingsPanel.addView(audio);
         Button gpsButton=button("启用 GPS 速度",CARD);settingsPanel.addView(gpsButton);gpsButton.setOnClickListener(v->requestGps());
-        settingsPanel.addView(text("全屏取景可能裁切边缘。GPS仅用于屏幕显示，不上传，不写入录像。旋转手机只改变取景方向，录像方向按开始时固定。请停车后操作。",13,MUTED));
+        settingsPanel.addView(text("全屏取景保持比例并居中裁切；完整比例模式保留全部画面。方向微调仅影响预览。GPS仅用于屏幕显示，不上传，不写入录像。旋转手机只改变取景方向，录像方向按开始时固定。请停车后操作。",13,MUTED));
         recordButton.setOnClickListener(v->{if(RecorderService.active)action(RecorderService.STOP);else if(!starting)requestStart();});library.setOnClickListener(v->showLibrary());settingsButton.setOnClickListener(v->showSettings());
         applyOrientation();layoutRail();root.requestApplyInsets();refresh();
     }
@@ -186,6 +191,8 @@ public class MainActivity extends Activity {
         d.setOnDismissListener(x->{saveSettings();v.removeView(settingsPanel);immersive();});rightDialog(d);
     }
     private void saveSettings(){
+        live.presentation(previewMode.getSelectedItemPosition()==0,90*previewCorrection.getSelectedItemPosition());
+        getSharedPreferences("settings",MODE_PRIVATE).edit().putInt("previewMode",previewMode.getSelectedItemPosition()).putInt("previewCorrection",previewCorrection.getSelectedItemPosition()).apply();
         getSharedPreferences("settings",MODE_PRIVATE).edit().putInt("quality",quality.getSelectedItemPosition()).putInt("minutes",minutes.getSelectedItemPosition()).putInt("quota",quota.getSelectedItemPosition()).putBoolean("audio",audio.isChecked()).apply();
     }
     private int displayRotation(){

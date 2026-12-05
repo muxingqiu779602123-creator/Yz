@@ -17,6 +17,10 @@ final class LivePreview implements TextureView.SurfaceTextureListener {
     private final TextureView view;
     private final Runnable changed;
     private boolean attached;
+    private boolean fill=true;
+    private int correction=0;
+    private int lastW=-1,lastH=-1,lastBW=-1,lastBH=-1,lastSensor=-1,lastDisplay=-1,lastCorrection=-1;
+    private boolean lastFill;
     LivePreview(TextureView v,Runnable changed){view=v;this.changed=changed;v.setSurfaceTextureListener(this);if(v.isAvailable())onSurfaceTextureAvailable(v.getSurfaceTexture(),v.getWidth(),v.getHeight());}
     static synchronized Surface output(){return output;}
     static boolean ready(){return ready;}
@@ -37,14 +41,27 @@ final class LivePreview implements TextureView.SurfaceTextureListener {
         return output;
     }
     void orientation(int degrees){display=degrees;fit();}
+    void presentation(boolean fullscreen,int manualDegrees){fill=fullscreen;correction=manualDegrees;fit();}
     private void fit(){
-        int vw=view.getWidth(),vh=view.getHeight();if(vw<=0||vh<=0)return;
-        int rot=(sensor-display+360)%360;boolean turn=rot==90||rot==270;
-        float iw=turn?bufferH:bufferW,ih=turn?bufferW:bufferH;
-        float scale=Math.max(vw/iw,vh/ih);
-        Matrix mat=new Matrix();mat.setScale(bufferW*scale/vw,bufferH*scale/vh,vw/2f,vh/2f);
-        if(rot!=0)mat.postRotate(rot,vw/2f,vh/2f);
+        int vw=view.getWidth(),vh=view.getHeight();
+        int bw=bufferW,bh=bufferH,ss=sensor,dd=display,manual=correction;
+        if(vw<=0||vh<=0||bw<=0||bh<=0)return;
+        if(vw==lastW&&vh==lastH&&bw==lastBW&&bh==lastBH&&ss==lastSensor&&dd==lastDisplay&&manual==lastCorrection&&fill==lastFill)return;
+        // Camera2 / TextureView already rotates the buffer to the device's natural orientation.
+        // Only compensate display rotation here, not sensor rotation again.
+        boolean sensorSwaps=(ss%180)!=0;
+        float naturalW=sensorSwaps?bh:bw,naturalH=sensorSwaps?bw:bh;
+        int rotation=((manual-dd)%360+360)%360;
+        boolean swaps=(rotation%180)!=0;
+        float orientedW=swaps?naturalH:naturalW,orientedH=swaps?naturalW:naturalH;
+        float sx=vw/orientedW,sy=vh/orientedH;
+        float scale=fill?Math.max(sx,sy):Math.min(sx,sy);
+        // Undo the view's default stretching, then apply one uniform image-space scale.
+        Matrix mat=new Matrix();
+        mat.setScale(naturalW*scale/vw,naturalH*scale/vh,vw/2f,vh/2f);
+        if(rotation!=0)mat.postRotate(rotation,vw/2f,vh/2f);
         view.setTransform(mat);
+        lastW=vw;lastH=vh;lastBW=bw;lastBH=bh;lastSensor=ss;lastDisplay=dd;lastCorrection=manual;lastFill=fill;
     }
     @Override public void onSurfaceTextureAvailable(SurfaceTexture texture,int w,int h){
         synchronized(LivePreview.class){
@@ -54,12 +71,12 @@ final class LivePreview implements TextureView.SurfaceTextureListener {
             }
             ready=true;attached=true;
         }
-        fit();RecorderService.previewChanged();changed.run();
+        lastW=-1;fit();RecorderService.previewChanged();changed.run();
     }
     @Override public void onSurfaceTextureSizeChanged(SurfaceTexture t,int w,int h){fit();}
     @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture t){
         synchronized(LivePreview.class){if(t==retained&&attached){ready=false;attached=false;visible=false;RecorderService.previewChanged();changed.run();return false;}}
         return true;
     }
-    @Override public void onSurfaceTextureUpdated(SurfaceTexture t){}
+    @Override public void onSurfaceTextureUpdated(SurfaceTexture t){fit();}
 }
