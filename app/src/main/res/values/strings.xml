@@ -1,0 +1,1 @@
+<resources><string name="service_description">仅在您主动操作悬浮按钮时读取当前应用界面并执行已确认的指令。可随时停止和关闭无障碍权限。不会在后台主动读取或上传屏幕。</string></resources>
