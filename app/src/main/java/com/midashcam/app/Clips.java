@@ -26,17 +26,37 @@ final class Clips {
         return a;
     }
     static boolean locked(File f) { return f.getName().startsWith("LOCK_"); }
-    static File lock(File f) {
+    static synchronized File lock(File f) {
         if(f==null || locked(f) || !f.isFile()) return f;
         File n=new File(f.getParentFile(),"LOCK_"+f.getName());
-        return f.renameTo(n) ? n : f;
+        if(f.renameTo(n)){if(f.equals(busy))busy=n;return n;}return f;
     }
     static File finish(File p, boolean protect) {
         if(p==null || !p.isFile() || p.length()==0) { if(p!=null) p.delete(); return null; }
+        if(!validVideo(p)){if(protect&&!locked(p)){File n=new File(p.getParentFile(),"LOCK_"+p.getName());p.renameTo(n);}return null;}
         String name=p.getName().replaceFirst("\\.part$", ".mp4");
         if(protect && !name.startsWith("LOCK_")) name="LOCK_"+name;
         File n=new File(p.getParentFile(),name);
         return p.renameTo(n) ? n : null;
+    }
+    private static boolean validVideo(File file){
+        for(int tries=0;tries<3;tries++){
+            android.media.MediaExtractor e=new android.media.MediaExtractor();
+            try{
+                e.setDataSource(file.getAbsolutePath());
+                for(int i=0;i<e.getTrackCount();i++){
+                    android.media.MediaFormat f=e.getTrackFormat(i);
+                    String mime=f.getString(android.media.MediaFormat.KEY_MIME);
+                    if(mime!=null&&mime.startsWith("video/")){
+                        e.selectTrack(i);
+                        if(e.getSampleTime()>=0)return true;
+                        e.unselectTrack(i);
+                    }
+                }
+            }catch(Exception ignored){}finally{try{e.release();}catch(Exception ignored){}}
+            if(tries<2)android.os.SystemClock.sleep(150);
+        }
+        return false;
     }
     static long used(File d) { long n=0; for(File f:files(d)) n+=f.length(); return n; }
     static synchronized boolean reserve(File d,long cap,long upcoming) {

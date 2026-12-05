@@ -48,7 +48,7 @@ public class RecorderService extends Service {
                 if(audio) type|=ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
                 startForeground(NOTIF,notification(),type);
             } catch(Exception e) { status="启动失败："+e.getMessage(); active=false; stopSelf(); return START_NOT_STICKY; }
-            final int quality=i.getIntExtra("quality",1080), min=i.getIntExtra("minutes",3), gb=i.getIntExtra("gb",10), rot=i.getIntExtra("rotation",0);
+            final int quality=i.getIntExtra("quality",1080), min=i.getIntExtra("seconds",15), gb=i.getIntExtra("gb",10), rot=i.getIntExtra("rotation",0);
             h.post(()->begin(quality,min,gb,rot));
         } else if(STOP.equals(a)) h.post(()->finishAll("已停止录像"));
         else if(LOCK.equals(a)) h.post(this::protect);
@@ -78,7 +78,7 @@ public class RecorderService extends Service {
             List<Size> list=Arrays.asList(sizes); Size actual=list.contains(preferred)?preferred:list.contains(fallback)?fallback:null;
             if(actual==null) throw new IOException("设备没有所需的720p/1080p录像模式");
             width=actual.getWidth();height=actual.getHeight();bitrate=height==1080?10_000_000:5_000_000;
-            segmentBytes=(long)(bitrate+(audio?128000:0))*60*minutes/8;
+            segmentBytes=(long)(bitrate+(audio?128000:0))*Math.max(10,minutes)/8;
             if(!Clips.reserve(dir,cap,segmentBytes+16*1024*1024L)) throw new IOException("空间不足；请导出或删除旧锁定视频");
             Integer sensor=cc.get(CameraCharacteristics.SENSOR_ORIENTATION); int orientation=((sensor==null?90:sensor)-rotation+360)%360;
             prepare(orientation);
@@ -140,9 +140,9 @@ public class RecorderService extends Service {
             catch(Exception e){finishAll("切片准备失败："+e.getMessage());}
         } else if(what==MediaRecorder.MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED){
             if(pending==null){finishAll("切片状态异常，录像停止");return;}
-            previous=Clips.finish(current,protectCurrent); if(previous==null){finishAll("上一段文件保存失败");return;} count++;
+            previous=Clips.finish(current,protectCurrent); if(previous!=null)count++;
             current=pending; pending=null; protectCurrent=protectPending;protectPending=false;
-            update("录像中 · "+height+"p · 已保存 "+count+" 段");
+            update(previous==null?"上一段未通过视频校验，已保留原始文件；继续录像":"录像中 · "+height+"p · 已保存 "+count+" 段");
         } else if(what==MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED){finishAll("编码器达到文件限制，录像停止");}
     }
     private void protect(){
@@ -153,12 +153,13 @@ public class RecorderService extends Service {
     }
     private void finishAll(String message){
         if(!running&&!active)return;running=false;h.removeCallbacks(monitor);
-        if(session!=null){try{session.stopRepeating();}catch(Exception ignored){}try{session.close();}catch(Exception ignored){}session=null;}
+        if(session!=null){try{session.stopRepeating();}catch(Exception ignored){}}
         boolean valid=false;
         if(recorder!=null){if(recording){try{recorder.stop();valid=true;}catch(Exception ignored){}}try{recorder.release();}catch(Exception ignored){}recorder=null;}
+        if(session!=null){try{session.close();}catch(Exception ignored){}session=null;}
         if(camera!=null){try{camera.close();}catch(Exception ignored){}camera=null;}
         if(preview!=null){preview.close();preview=null;} LivePreview.frame=null;LivePreview.state="开始录像后显示实时画面";
-        if(valid){if(Clips.finish(current,protectCurrent)!=null)count++;if(pending!=null&&pending.length()>0){if(Clips.finish(pending,protectPending)!=null)count++;}else if(pending!=null)pending.delete();}
+        if(valid){if(Clips.finish(current,protectCurrent)!=null)count++;else message+="；最后片段未通过视频校验，保留原始文件";if(pending!=null&&pending.length()>0){if(Clips.finish(pending,protectPending)!=null)count++;}else if(pending!=null)pending.delete();}
         else { if(current!=null&&current.length()==0)current.delete();if(pending!=null&&pending.length()==0)pending.delete();if(recording)message+="；最后片段可能损坏，保留.part"; }
         current=null;pending=null;previous=null;recording=false;protectCurrent=false;protectPending=false;
         if(wake!=null&&wake.isHeld())wake.release();wake=null;startedAt=0;status=message;active=false;
