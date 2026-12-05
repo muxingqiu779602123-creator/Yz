@@ -64,7 +64,7 @@ public class RecorderService extends Service {
         PendingIntent pi=PendingIntent.getActivity(this,0,open,PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,RecorderService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE);
         PendingIntent lock=PendingIntent.getService(this,2,new Intent(this,RecorderService.class).setAction(LOCK),PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_record).setContentTitle("骑行记录仪 · 录像服务").setContentText(status).setContentIntent(pi).setOngoing(true).setOnlyAlertOnce(true).addAction(new Notification.Action.Builder(null,"锁定片段",lock).build()).addAction(new Notification.Action.Builder(null,"停止",stop).build()).build();
+        return new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_record).setContentTitle("记录仪 · 录像服务").setContentText(status).setContentIntent(pi).setOngoing(true).setOnlyAlertOnce(true).addAction(new Notification.Action.Builder(null,"锁定片段",lock).build()).addAction(new Notification.Action.Builder(null,"停止",stop).build()).build();
     }
     private void update(String s) { status=s; if(active) getSystemService(NotificationManager.class).notify(NOTIF,notification()); }
     private void begin(int quality,int min,int gb,int rot) {
