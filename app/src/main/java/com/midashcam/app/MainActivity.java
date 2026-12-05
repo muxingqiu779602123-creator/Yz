@@ -17,6 +17,12 @@ public class MainActivity extends Activity {
     private final Handler ui=new Handler(Looper.getMainLooper());
     private TextView status,clock,storage,previewMessage,savedClips,gpsStatus;
     private FrameLayout hudLayer;
+    private FrameLayout sleepHud;
+    private TextView sleepDot,sleepTime,sleepHint;
+    private boolean sleepMode=false,libraryOpen=false;
+    private long lastTouch=0;
+    private ClipGallery gallery;
+    private Spinner sleepDelay;
     private LinearLayout topHud,leftHud,rightHud;
     private SpeedHud speedHud;
     private StandbyCamera standby;
@@ -91,7 +97,7 @@ public class MainActivity extends Activity {
         leftHud=stack();rightHud=stack();
         lock=overlay("锁定","紧急锁定视频",0x99000000,12);side(leftHud,lock);lock.setOnClickListener(v->action(RecorderService.LOCK));
         orientationButton=overlay("旋转","屏幕方向",0x99000000,12);side(leftHud,orientationButton);orientationButton.setOnClickListener(v->chooseOrientation());
-        Button dim=overlay("亮度","切换低亮度",0x99000000,12);side(rightHud,dim);dim.setOnClickListener(v->{dimmed=!dimmed;WindowManager.LayoutParams p=getWindow().getAttributes();p.screenBrightness=dimmed?0.12f:-1f;getWindow().setAttributes(p);dim.setText(dimmed?"正常":"亮度");});
+        Button dim=overlay("息屏","低亮度录像提示",0x99000000,12);side(rightHud,dim);dim.setOnClickListener(v->{if(RecorderService.active&&RecorderService.startedAt>0)enterSleep();else Toast.makeText(this,"开始录像后可进入息屏提示模式",Toast.LENGTH_SHORT).show();});
         latestButton=overlay("回看","播放最近已保存片段",0x99000000,12);side(rightHud,latestButton);latestButton.setOnClickListener(v->playLatest());
         place(leftHud,-2,-2,Gravity.LEFT|Gravity.CENTER_VERTICAL,10,0);place(rightHud,-2,-2,Gravity.RIGHT|Gravity.CENTER_VERTICAL,10,0);
         speedHud=new SpeedHud(this);FrameLayout.LayoutParams sp=new FrameLayout.LayoutParams(dp(220),dp(100),Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);sp.bottomMargin=dp(88);hudLayer.addView(speedHud,sp);
@@ -102,6 +108,9 @@ public class MainActivity extends Activity {
         place(recordControls,-2,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL,0,9);
         settingsPanel=stack();pad(settingsPanel);
         SharedPreferences p=getSharedPreferences("settings",MODE_PRIVATE);
+        settingsPanel.addView(text("录像自动息屏提示",14,MUTED));
+        sleepDelay=spinner(new String[]{"关闭自动息屏","15 秒","30 秒","60 秒","120 秒"},Math.max(0,Math.min(4,p.getInt("sleepDelay",2))));settingsPanel.addView(sleepDelay);
+        settingsPanel.addView(text("黑屏仅保留红色录像标记和计时，轻点恢复。按电源键真正锁屏时由系统通知提示。",12,MUTED));
         settingsPanel.addView(text("取景比例（仅影响屏幕）",14,MUTED));
         previewMode=spinner(new String[]{"等比例全屏（居中裁切）","完整原比例（允许黑边）"},Math.max(0,Math.min(1,p.getInt("previewMode",0))));settingsPanel.addView(previewMode);
         settingsPanel.addView(text("取景方向微调（默认自动）",14,MUTED));
@@ -114,11 +123,54 @@ public class MainActivity extends Activity {
         Button gpsButton=button("启用 GPS 速度",CARD);settingsPanel.addView(gpsButton);gpsButton.setOnClickListener(v->requestGps());
         settingsPanel.addView(text("全屏取景保持比例并居中裁切；完整比例模式保留全部画面。方向微调仅影响预览。GPS仅用于屏幕显示，不上传，不写入录像。旋转手机只改变取景方向，录像方向按开始时固定。请停车后操作。",13,MUTED));
         recordButton.setOnClickListener(v->{if(RecorderService.active)action(RecorderService.STOP);else if(!starting)requestStart();});library.setOnClickListener(v->showLibrary());settingsButton.setOnClickListener(v->showSettings());
-        applyOrientation();layoutRail();root.requestApplyInsets();refresh();
+        buildSleepHud(root);
+        Button backToGallery=button("全部录像",CARD);rail.addView(backToGallery);backToGallery.setOnClickListener(v->showLibrary());
+        applyOrientation();layoutRail();root.requestApplyInsets();lastTouch=SystemClock.elapsedRealtime();refresh();
+    }
+    private void buildSleepHud(FrameLayout root){
+        sleepHud=new FrameLayout(this);sleepHud.setBackgroundColor(0xff000000);sleepHud.setVisibility(View.GONE);sleepHud.setClickable(true);sleepHud.setContentDescription("录像进行中，点击恢复实时画面");
+        LinearLayout center=stack();center.setGravity(Gravity.CENTER);
+        sleepDot=text("● REC",18,0xffff4141);sleepDot.setGravity(Gravity.CENTER);center.addView(sleepDot);
+        sleepTime=text("00:00:00",26,0xffaaaaaa);sleepTime.setGravity(Gravity.CENTER);sleepTime.setTypeface(android.graphics.Typeface.MONOSPACE);center.addView(sleepTime);
+        sleepHint=text("轻点屏幕恢复",12,0xff666666);sleepHint.setGravity(Gravity.CENTER);center.addView(sleepHint);
+        sleepHud.addView(center,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));root.addView(sleepHud,new FrameLayout.LayoutParams(-1,-1));
+        sleepHud.setOnClickListener(v->exitSleep());
+    }
+    private void enterSleep(){
+        if(sleepMode||!resumed||!RecorderService.active||RecorderService.startedAt<=0||libraryOpen||replay.showing())return;
+        sleepMode=true;LivePreview.visibility(false);liveImage.setAlpha(0f);hudLayer.setVisibility(View.GONE);
+        sleepHud.setVisibility(View.VISIBLE);
+        WindowManager.LayoutParams p=getWindow().getAttributes();p.screenBrightness=0.03f;getWindow().setAttributes(p);
+        updateSleep();
+    }
+    private void exitSleep(){
+        lastTouch=SystemClock.elapsedRealtime();
+        if(!sleepMode)return;
+        sleepMode=false;sleepHud.setVisibility(View.GONE);liveImage.setAlpha(1f);hudLayer.setVisibility(View.VISIBLE);
+        WindowManager.LayoutParams p=getWindow().getAttributes();p.screenBrightness=-1f;getWindow().setAttributes(p);
+        LivePreview.visibility(resumed&&!libraryOpen&&!replay.showing());
+    }
+    private void updateSleep(){
+        if(sleepHud==null)return;
+        long now=SystemClock.elapsedRealtime();
+        if(sleepMode){
+            if(!RecorderService.active||RecorderService.startedAt<=0){exitSleep();Toast.makeText(this,RecorderService.status,Toast.LENGTH_LONG).show();return;}
+            long t=(now-RecorderService.startedAt)/1000;
+            sleepTime.setText(String.format(Locale.US,"%02d:%02d:%02d",t/3600,t/60%60,t%60));
+            sleepDot.setAlpha(t%2==0?1f:0.35f);
+            return;
+        }
+        if(sleepDelay==null||!resumed||!hasWindowFocus()||libraryOpen||replay.showing()||!RecorderService.active||RecorderService.startedAt<=0)return;
+        int seconds=new int[]{0,15,30,60,120}[sleepDelay.getSelectedItemPosition()];
+        if(seconds>0&&now-Math.max(lastTouch,RecorderService.startedAt)>=seconds*1000L)enterSleep();
+    }
+    @Override public boolean dispatchTouchEvent(android.view.MotionEvent event){
+        if(event.getAction()==android.view.MotionEvent.ACTION_DOWN)lastTouch=SystemClock.elapsedRealtime();
+        return super.dispatchTouchEvent(event);
     }
     private void syncStandby(){
         if(standby==null)return;
-        if(resumed&&!starting&&!RecorderService.active&&!replay.showing()&&granted(Manifest.permission.CAMERA)&&LivePreview.ready())standby.start(displayRotation());
+        if(resumed&&!starting&&!RecorderService.active&&!libraryOpen&&!sleepMode&&!replay.showing()&&granted(Manifest.permission.CAMERA)&&LivePreview.ready())standby.start(displayRotation());
         else standby.stop(null);
     }
     private void requestGps(){
@@ -192,7 +244,7 @@ public class MainActivity extends Activity {
     }
     private void saveSettings(){
         live.presentation(previewMode.getSelectedItemPosition()==0,90*previewCorrection.getSelectedItemPosition());
-        getSharedPreferences("settings",MODE_PRIVATE).edit().putInt("previewMode",previewMode.getSelectedItemPosition()).putInt("previewCorrection",previewCorrection.getSelectedItemPosition()).apply();
+        getSharedPreferences("settings",MODE_PRIVATE).edit().putInt("sleepDelay",sleepDelay.getSelectedItemPosition()).putInt("previewMode",previewMode.getSelectedItemPosition()).putInt("previewCorrection",previewCorrection.getSelectedItemPosition()).apply();
         getSharedPreferences("settings",MODE_PRIVATE).edit().putInt("quality",quality.getSelectedItemPosition()).putInt("minutes",minutes.getSelectedItemPosition()).putInt("quota",quota.getSelectedItemPosition()).putBoolean("audio",audio.isChecked()).apply();
     }
     private int displayRotation(){
@@ -200,17 +252,17 @@ public class MainActivity extends Activity {
         return r==Surface.ROTATION_90?90:r==Surface.ROTATION_180?180:r==Surface.ROTATION_270?270:0;
     }
     @Override protected void onResume(){
-        super.onResume();resumed=true;immersive();lastRotation=-1;updateOrientation();LivePreview.visibility(!replay.showing());
+        super.onResume();resumed=true;immersive();lastRotation=-1;updateOrientation();LivePreview.visibility(!replay.showing()&&!libraryOpen&&!sleepMode);lastTouch=SystemClock.elapsedRealtime();
         getSystemService(android.hardware.display.DisplayManager.class).registerDisplayListener(displayListener,ui);
         ui.removeCallbacks(tick);ui.post(tick);
         syncStandby();startGps();
         if(!initialPermissionsAsked&&!granted(Manifest.permission.CAMERA)){initialPermissionsAsked=true;requestPermissions(new String[]{Manifest.permission.CAMERA,Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION},72);}
     }
     @Override protected void onPause(){
-        resumed=false;standby.stop(null);stopGps();getSystemService(android.hardware.display.DisplayManager.class).unregisterDisplayListener(displayListener);ui.removeCallbacks(tick);closeReplay();LivePreview.visibility(false);super.onPause();
+        resumed=false;exitSleep();standby.stop(null);stopGps();getSystemService(android.hardware.display.DisplayManager.class).unregisterDisplayListener(displayListener);ui.removeCallbacks(tick);closeReplay();LivePreview.visibility(false);super.onPause();
     }
     @Override protected void onDestroy(){
-        resumed=false;ui.removeCallbacksAndMessages(null);if(standby!=null)standby.stop(null);stopGps();if(replay!=null)replay.dispose();disk.shutdownNow();super.onDestroy();
+        resumed=false;if(gallery!=null)gallery.dismiss();ui.removeCallbacksAndMessages(null);if(standby!=null)standby.stop(null);stopGps();if(replay!=null)replay.dispose();disk.shutdownNow();super.onDestroy();
     }
     private void setText(TextView view,String text){if(!text.contentEquals(view.getText()))view.setText(text);}
     private void refresh(){
@@ -225,13 +277,13 @@ public class MainActivity extends Activity {
         recordButton.setEnabled(active||(!starting&&!requestedStart&&!exporting&&LivePreview.ready()));
         lock.setEnabled(active&&RecorderService.startedAt>0);quality.setEnabled(!active);minutes.setEnabled(!active);quota.setEnabled(!active);audio.setEnabled(!active);settingsButton.setEnabled(!active);
         latestButton.setEnabled(cached.length>0&&!exporting);
-        if(!replay.showing()){
+        if(!replay.showing()&&!sleepMode&&!libraryOpen){
             liveImage.setAlpha(1f);
             previewMessage.setVisibility((active?RecorderService.previewOn:standby.showing)&&!starting?View.GONE:View.VISIBLE);
             if(previewMessage.getVisibility()==View.VISIBLE)setText(previewMessage,starting?"正在切换录像":active?LivePreview.state:granted(Manifest.permission.CAMERA)?standby.state:"请授权相机以开始取景");
         }
         if(active)starting=false;
-        updateGps();syncStandby();
+        if(!sleepMode)updateGps();syncStandby();updateSleep();
         if(resumed&&!scanning&&SystemClock.elapsedRealtime()-lastScan>=3000){
             scanning=true;lastScan=SystemClock.elapsedRealtime();
             disk.execute(()->{File dir=Clips.dir(this);File[] all=Clips.files(dir);long bytes=0;ArrayList<File> valid=new ArrayList<>();
@@ -259,11 +311,16 @@ public class MainActivity extends Activity {
     }
     private void action(String a){if(RecorderService.active)try{startService(new Intent(this,RecorderService.class).setAction(a));}catch(Exception e){Toast.makeText(this,e.getMessage(),Toast.LENGTH_LONG).show();}}
     private void showLibrary(){
-        if(exporting){Toast.makeText(this,"正在导出，请稍后",Toast.LENGTH_SHORT).show();return;}
-        File[] a=Clips.files(Clips.dir(this));ArrayList<File> list=new ArrayList<>();ArrayList<String> labels=new ArrayList<>();
-        for(int k=a.length-1;k>=0;k--){File f=a[k];boolean part=f.getName().endsWith(".part");if(part&&RecorderService.active)continue;list.add(f);labels.add((Clips.locked(f)?"[锁定] ":part?"[未完成] ":"")+f.getName()+String.format(Locale.CHINA,"\n%.1f MB",f.length()/1048576.0));}
-        labels.add("从系统文件打开视频（含旧版本已导出视频）");
-        rightDialog(new AlertDialog.Builder(this).setTitle("录像库 · "+list.size()+" 个文件").setItems(labels.toArray(new String[0]),(d,w)->{if(w==list.size())pickVideo();else clipMenu(list.get(w));}).setNegativeButton("关闭",null).create());
+        if(exporting){Toast.makeText(this,"正在导出",Toast.LENGTH_SHORT).show();return;}
+        if(libraryOpen)return;
+        exitSleep();closeReplay();libraryOpen=true;standby.stop(null);LivePreview.visibility(false);
+        gallery=new ClipGallery(this,
+            f->{refreshPlayable();play(f);},
+            this::clipMenu,this::pickVideo,
+            ()->{gallery=null;libraryOpen=false;lastTouch=SystemClock.elapsedRealtime();if(resumed&&!isFinishing()&&!isDestroyed()){LivePreview.visibility(!replay.showing());syncStandby();}});
+    }
+    private void refreshPlayable(){
+        ArrayList<File> a=new ArrayList<>();for(File f:Clips.files(Clips.dir(this)))if(f.getName().endsWith(".mp4")&&f.length()>0)a.add(f);cached=a.toArray(new File[0]);
     }
     private void clipMenu(File f){boolean part=f.getName().endsWith(".part");String[] options=part?new String[]{"导出原始文件（尝试恢复用）","删除"}:new String[]{"播放","导出到系统相册","删除"};new AlertDialog.Builder(this).setTitle(f.getName()).setItems(options,(d,w)->{if(!part&&w==0)play(f);else if(w==options.length-2)export(f,part);else new AlertDialog.Builder(this).setMessage("确认永久删除此文件？").setPositiveButton("删除",(x,y)->{Toast.makeText(this,Clips.delete(f)?"已删除":"删除失败",Toast.LENGTH_SHORT).show();showLibrary();}).setNegativeButton("取消",null).show();}).setNegativeButton("返回",(d,w)->showLibrary()).show();}
     private File[] playable(){return cached;}
@@ -276,6 +333,7 @@ public class MainActivity extends Activity {
     private void closeReplay(){if(replay!=null&&replay.showing()){replay.close();liveImage.setAlpha(1f);hudLayer.setVisibility(View.VISIBLE);railScroll.setVisibility(View.GONE);LivePreview.visibility(resumed);refresh();syncStandby();}}
     private void play(File f){
         if(exporting)return;
+        exitSleep();
         if(!f.isFile()){Toast.makeText(this,"文件不存在或已被循环清理",Toast.LENGTH_SHORT).show();return;}
         LivePreview.visibility(false);liveImage.setAlpha(0f);previewMessage.setVisibility(View.GONE);hudLayer.setVisibility(View.GONE);railScroll.setVisibility(View.VISIBLE);standby.stop(null);replay.open(f);railScroll.smoothScrollTo(0,0);
     }
@@ -287,7 +345,7 @@ public class MainActivity extends Activity {
         super.onActivityResult(req,result,data);
         if(req==99&&result==RESULT_OK&&data!=null&&data.getData()!=null){Uri u=data.getData();ui.post(()->{if(!isFinishing()){LivePreview.visibility(false);liveImage.setAlpha(0f);previewMessage.setVisibility(View.GONE);hudLayer.setVisibility(View.GONE);railScroll.setVisibility(View.VISIBLE);standby.stop(null);replay.open(u);}});}
     }
-    @Override public void onBackPressed(){if(replay.showing())closeReplay();else super.onBackPressed();}
+    @Override public void onBackPressed(){if(sleepMode)exitSleep();else if(replay.showing())closeReplay();else super.onBackPressed();}
     private void export(File f,boolean part){
         if(exporting)return;closeReplay();exporting=true;Clips.setBusy(f);Toast.makeText(this,"正在导出",Toast.LENGTH_SHORT).show();
         new Thread(()->{Uri uri=null;String result;try{
