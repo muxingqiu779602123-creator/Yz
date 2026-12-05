@@ -20,7 +20,14 @@ public class MainActivity extends Activity {
     private LivePreview live;
     private LinearLayout settingsPanel,rail,recordControls;
     private ScrollView railScroll;
-    private Button settingsButton,latestButton,recordButton,lock,railToggle;
+    private Button settingsButton,latestButton,recordButton,lock,railToggle,orientationButton;
+    private FrameLayout screenRoot;
+    private int screenMode=0,lastRotation=-1,safeRight=0;
+    private final android.hardware.display.DisplayManager.DisplayListener displayListener=new android.hardware.display.DisplayManager.DisplayListener(){
+        public void onDisplayAdded(int id){}
+        public void onDisplayRemoved(int id){}
+        public void onDisplayChanged(int id){if(resumed&&id==getWindowManager().getDefaultDisplay().getDisplayId())updateOrientation();}
+    };
     private Spinner quality,minutes,quota;
     private CheckBox audio;
     private boolean requestedStart=false,exporting=false,resumed=false,railHidden=false;
@@ -39,7 +46,8 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle b){
         super.onCreate(b);getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         immersive();
-        FrameLayout root=new FrameLayout(this);root.setBackgroundColor(0xff050707);setContentView(root);
+        screenMode=Math.max(0,Math.min(2,getSharedPreferences("settings",MODE_PRIVATE).getInt("screenMode",0)));
+        FrameLayout root=new FrameLayout(this);screenRoot=root;root.setBackgroundColor(0xff050707);setContentView(root);
         liveImage=new TextureView(this);root.addView(liveImage,new FrameLayout.LayoutParams(-1,-1));
         previewMessage=text("开始录像后显示实时画面",16,MUTED);previewMessage.setGravity(Gravity.CENTER);root.addView(previewMessage,new FrameLayout.LayoutParams(-1,-1));
         live=new LivePreview(liveImage,()->{if(!isFinishing()&&recordButton!=null)refresh();});
@@ -50,17 +58,18 @@ public class MainActivity extends Activity {
         root.setOnApplyWindowInsetsListener((v,insets)->{
             int safe=0;
             if(insets.getDisplayCutout()!=null)safe=insets.getDisplayCutout().getSafeInsetRight();
-            rail.setPadding(dp(8),dp(4),dp(8)+safe,dp(4));return insets;
+            safeRight=safe;rail.setPadding(dp(6),dp(4),dp(6)+safeRight,dp(4));layoutRail();return insets;
         });
         railToggle=button("隐藏 ›",CARD);rail.addView(railToggle);railToggle.setOnClickListener(v->toggleRail(root));
-        TextView title=text("RIDE  /  V4.0",12,MUTED);rail.addView(title);
+        TextView title=text("RIDE  /  V4.1",12,MUTED);rail.addView(title);
+        orientationButton=button(orientationLabel(),CARD);rail.addView(orientationButton);orientationButton.setOnClickListener(v->chooseOrientation());
         status=text("待机",13,WHITE);status.setMaxLines(2);rail.addView(status);
         clock=text("00:00:00",24,WHITE);rail.addView(clock);
         recordControls=stack();rail.addView(recordControls);
         recordButton=button("● 开始录像",RED);recordControls.addView(recordButton);lock=button("紧急锁定",TEAL);recordControls.addView(lock);
         latestButton=button("▶ 最新录像",TEAL);recordControls.addView(latestButton);
         LinearLayout options=new LinearLayout(this);Button library=button("录像库",CARD);settingsButton=button("设置",CARD);
-        options.addView(library,new LinearLayout.LayoutParams(0,-2,1));options.addView(settingsButton,new LinearLayout.LayoutParams(0,-2,1));recordControls.addView(options);
+        options.setOrientation(LinearLayout.VERTICAL);options.addView(library,new LinearLayout.LayoutParams(-1,-2));options.addView(settingsButton,new LinearLayout.LayoutParams(-1,-2));recordControls.addView(options);
         rail.addView(replay.controls());
         savedClips=text("暂无已保存录像",11,MUTED);rail.addView(savedClips);storage=text("",10,MUTED);rail.addView(storage);
         settingsPanel=stack();pad(settingsPanel);
@@ -69,15 +78,41 @@ public class MainActivity extends Activity {
         settingsPanel.addView(text("回看更新间隔（按码率估算）",14,MUTED));minutes=spinner(new String[]{"约 15 秒","约 30 秒","约 1 分钟","约 3 分钟","约 5 分钟"},Math.min(4,p.getInt("minutes",0)));settingsPanel.addView(minutes);
         settingsPanel.addView(text("录像空间上限（包含锁定文件）",14,MUTED));quota=spinner(new String[]{"5 GiB","10 GiB","20 GiB","40 GiB"},p.getInt("quota",1));settingsPanel.addView(quota);
         audio=new CheckBox(this);audio.setText("同时录制麦克风声音");audio.setChecked(p.getBoolean("audio",false));settingsPanel.addView(audio);
-        settingsPanel.addView(text("全屏取景可能裁切边缘，不改变实际保存视频。已完成片段可回看；回看时暂停取景输出，不暂停录像。请停车后操作。",13,MUTED));
+        settingsPanel.addView(text("全屏取景可能裁切边缘。自动方向跟随手机系统旋转设置。录制期间旋转仅改变界面和取景方向，保存的视频方向按本次录像开始时固定。回看已完成片段时不暂停录像。请停车后操作。",13,MUTED));
         recordButton.setOnClickListener(v->{if(RecorderService.active)action(RecorderService.STOP);else requestStart();});
         lock.setOnClickListener(v->action(RecorderService.LOCK));latestButton.setOnClickListener(v->playLatest());library.setOnClickListener(v->showLibrary());settingsButton.setOnClickListener(v->showSettings());
-        refresh();
+        applyOrientation();layoutRail();refresh();
+    }
+    private String orientationLabel(){return new String[]{"方向：自动","方向：横屏","方向：竖屏"}[screenMode];}
+    private void chooseOrientation(){
+        AlertDialog d=new AlertDialog.Builder(this).setTitle("屏幕方向").setSingleChoiceItems(new String[]{"自动（跟随系统旋转）","锁定横屏","锁定竖屏"},screenMode,(dialog,which)->{
+            screenMode=which;getSharedPreferences("settings",MODE_PRIVATE).edit().putInt("screenMode",which).apply();orientationButton.setText(orientationLabel());dialog.dismiss();applyOrientation();
+        }).setNegativeButton("关闭",null).create();rightDialog(d);
+    }
+    private void applyOrientation(){
+        int target=screenMode==1?android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:screenMode==2?android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER;
+        if(getRequestedOrientation()!=target)setRequestedOrientation(target);
+        if(screenRoot!=null)screenRoot.post(this::updateOrientation);
+    }
+    private void layoutRail(){
+        if(railScroll==null||screenRoot==null)return;
+        boolean portrait=getResources().getConfiguration().orientation==android.content.res.Configuration.ORIENTATION_PORTRAIT;
+        int width=dp(portrait?126:178)+safeRight;
+        FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)railScroll.getLayoutParams();
+        if(lp.width!=width){lp.width=width;railScroll.setLayoutParams(lp);}
+        if(showRailButton!=null){FrameLayout.LayoutParams sp=(FrameLayout.LayoutParams)showRailButton.getLayoutParams();if(sp.rightMargin!=safeRight){sp.rightMargin=safeRight;showRailButton.setLayoutParams(sp);}}
+    }
+    private void updateOrientation(){
+        if(isDestroyed()||live==null)return;
+        int r=displayRotation();if(lastRotation!=r){lastRotation=r;live.orientation(r);}layoutRail();
+    }
+    @Override public void onConfigurationChanged(android.content.res.Configuration cfg){
+        super.onConfigurationChanged(cfg);immersive();layoutRail();if(screenRoot!=null){screenRoot.requestApplyInsets();screenRoot.post(()->{lastRotation=-1;updateOrientation();});}
     }
     private Button showRailButton;
     private void toggleRail(FrameLayout root){
         railHidden=!railHidden;railScroll.setVisibility(railHidden?View.GONE:View.VISIBLE);
-        if(showRailButton==null){showRailButton=button("‹ 控制",CARD);FrameLayout.LayoutParams p=new FrameLayout.LayoutParams(dp(84),-2,Gravity.RIGHT|Gravity.TOP);p.topMargin=dp(8);root.addView(showRailButton,p);showRailButton.setOnClickListener(v->toggleRail(root));}
+        if(showRailButton==null){showRailButton=button("‹ 控制",CARD);FrameLayout.LayoutParams p=new FrameLayout.LayoutParams(dp(84),-2,Gravity.RIGHT|Gravity.TOP);p.topMargin=dp(8);p.rightMargin=safeRight;root.addView(showRailButton,p);showRailButton.setOnClickListener(v->toggleRail(root));}
         showRailButton.setVisibility(railHidden?View.VISIBLE:View.GONE);
     }
     private void immersive(){
@@ -101,11 +136,12 @@ public class MainActivity extends Activity {
         return r==Surface.ROTATION_90?90:r==Surface.ROTATION_180?180:r==Surface.ROTATION_270?270:0;
     }
     @Override protected void onResume(){
-        super.onResume();resumed=true;immersive();live.orientation(displayRotation());LivePreview.visibility(!replay.showing());
+        super.onResume();resumed=true;immersive();lastRotation=-1;updateOrientation();LivePreview.visibility(!replay.showing());
+        getSystemService(android.hardware.display.DisplayManager.class).registerDisplayListener(displayListener,ui);
         ui.removeCallbacks(tick);ui.post(tick);
     }
     @Override protected void onPause(){
-        resumed=false;ui.removeCallbacks(tick);closeReplay();LivePreview.visibility(false);super.onPause();
+        resumed=false;getSystemService(android.hardware.display.DisplayManager.class).unregisterDisplayListener(displayListener);ui.removeCallbacks(tick);closeReplay();LivePreview.visibility(false);super.onPause();
     }
     @Override protected void onDestroy(){
         resumed=false;ui.removeCallbacksAndMessages(null);if(replay!=null)replay.dispose();disk.shutdownNow();super.onDestroy();
@@ -113,6 +149,7 @@ public class MainActivity extends Activity {
     private void setText(TextView view,String text){if(!text.contentEquals(view.getText()))view.setText(text);}
     private void refresh(){
         if(recordButton==null)return;
+        if(resumed)updateOrientation();
         boolean active=RecorderService.active;setText(status,RecorderService.status);
         long t=RecorderService.startedAt==0?0:(SystemClock.elapsedRealtime()-RecorderService.startedAt)/1000;
         setText(clock,String.format(Locale.US,"%02d:%02d:%02d",t/3600,t/60%60,t%60));

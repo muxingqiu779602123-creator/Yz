@@ -2,6 +2,6 @@ plugins { id 'com.android.application' }
 android {
     namespace 'com.midashcam.app'
     compileSdk 35
-    defaultConfig { applicationId 'com.midashcam.app.v4'; minSdk 29; targetSdk 35; versionCode 4; versionName '4.0' }
+    defaultConfig { applicationId 'com.midashcam.app.v41'; minSdk 29; targetSdk 35; versionCode 5; versionName '4.1' }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }

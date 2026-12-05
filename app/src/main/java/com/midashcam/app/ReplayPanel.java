@@ -25,7 +25,8 @@ final class ReplayPanel extends FrameLayout implements SurfaceHolder.Callback {
     private volatile boolean playing;
     private File file;private Uri uri;
     private Surface output;
-    private int surfaceVersion;
+    private int resumePosition;
+    private boolean resumePlaying=true;
     private final Runnable pulse=new Runnable(){public void run(){
         if(closed)return;
         int id=generation;
@@ -46,7 +47,7 @@ final class ReplayPanel extends FrameLayout implements SurfaceHolder.Callback {
         time=label("00:00 / 00:00",12);controls.addView(time);
         seek=new SeekBar(context);seek.setMax(1);controls.addView(seek,new LinearLayout.LayoutParams(-1,dp(34)));
         toggle=button("暂停");controls.addView(toggle);
-        LinearLayout row=new LinearLayout(context);back=button("上一段");forward=button("下一段");row.addView(back,new LinearLayout.LayoutParams(0,-2,1));row.addView(forward,new LinearLayout.LayoutParams(0,-2,1));controls.addView(row);
+        LinearLayout row=new LinearLayout(context);row.setOrientation(LinearLayout.VERTICAL);back=button("上一段");forward=button("下一段");row.addView(back,new LinearLayout.LayoutParams(-1,-2));row.addView(forward,new LinearLayout.LayoutParams(-1,-2));controls.addView(row);
         Button live=button("返回取景");controls.addView(live);live.setOnClickListener(v->onClose.run());
         back.setOnClickListener(v->previous.run());forward.setOnClickListener(v->next.run());
         toggle.setOnClickListener(v->{
@@ -75,7 +76,7 @@ final class ReplayPanel extends FrameLayout implements SurfaceHolder.Callback {
     void open(File f){start(f,null,f.getName());}
     void open(Uri u){start(null,u,"系统视频");}
     private void start(File f,Uri u,String title){
-        close();file=f;uri=u;closed=false;Clips.setBusy(f);heading.setText(title);
+        close();file=f;uri=u;closed=false;resumePosition=0;resumePlaying=true;Clips.setBusy(f);heading.setText(title);
         info.setText("读取已保存的视频…");time.setText("00:00 / 00:00");seek.setProgress(0);seek.setEnabled(false);
         toggle.setText("读取中");toggle.setEnabled(false);back.setEnabled(f!=null);forward.setEnabled(f!=null);
         setVisibility(VISIBLE);controls.setVisibility(VISIBLE);if(output!=null&&output.isValid())openDecoder();ui.post(pulse);
@@ -83,7 +84,8 @@ final class ReplayPanel extends FrameLayout implements SurfaceHolder.Callback {
     private void openDecoder(){
         if(closed||output==null||!output.isValid())return;
         int id=++generation;Surface target=output;File f=file;Uri u=uri;
-        prepared=false;playing=false;position=0;duration=0;toggle.setEnabled(false);seek.setEnabled(false);toggle.setText("读取中");
+        final int restore=resumePosition;final boolean autoplay=resumePlaying;
+        prepared=false;playing=false;position=restore;duration=0;toggle.setEnabled(false);seek.setEnabled(false);toggle.setText("读取中");
         media.post(()->{
             release();if(id!=generation||closed)return;
             try{
@@ -95,8 +97,8 @@ final class ReplayPanel extends FrameLayout implements SurfaceHolder.Callback {
                     try{
                         duration=q.getDuration();videoW=q.getVideoWidth();videoH=q.getVideoHeight();
                         if(duration<=0)throw new IllegalStateException("没有有效视频时长");
-                        prepared=true;q.start();playing=true;
-                        ui.post(()->{if(id!=generation)return;fit();seek.setMax(duration);seek.setEnabled(true);toggle.setEnabled(true);toggle.setText("暂停");info.setText("已保存 · "+videoW+"×"+videoH);});
+                        prepared=true;if(restore>0)q.seekTo(Math.min(restore,Math.max(0,duration-1)),MediaPlayer.SEEK_CLOSEST_SYNC);if(autoplay)q.start();playing=autoplay;
+                        ui.post(()->{if(id!=generation)return;fit();seek.setMax(duration);seek.setProgress(Math.min(restore,duration));seek.setEnabled(true);toggle.setEnabled(true);toggle.setText(playing?"暂停":"播放");info.setText("已保存 · "+videoW+"×"+videoH);});
                     }catch(RuntimeException e){postError(id,"无法启动视频解码");}
                 });
                 p.setOnCompletionListener(q->{if(id==generation&&q==mp){playing=false;position=duration;ui.post(()->{if(id==generation)toggle.setText("重播");});}});
@@ -125,5 +127,5 @@ final class ReplayPanel extends FrameLayout implements SurfaceHolder.Callback {
     void dispose(){close();media.post(worker::quitSafely);}
     @Override public void surfaceCreated(SurfaceHolder holder){output=holder.getSurface();if(!closed)openDecoder();}
     @Override public void surfaceChanged(SurfaceHolder holder,int format,int w,int h){output=holder.getSurface();}
-    @Override public void surfaceDestroyed(SurfaceHolder holder){output=null;++generation;prepared=false;media.post(this::release);}
+    @Override public void surfaceDestroyed(SurfaceHolder holder){if(!closed){resumePosition=position;resumePlaying=playing;}output=null;++generation;prepared=false;media.post(this::release);}
 }

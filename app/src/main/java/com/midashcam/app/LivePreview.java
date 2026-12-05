@@ -23,7 +23,7 @@ final class LivePreview implements TextureView.SurfaceTextureListener {
     static boolean showing(){return visible&&ready;}
     static void visibility(boolean yes){visible=yes;RecorderService.previewChanged();}
     static synchronized Surface configure(StreamConfigurationMap map,int sensorDegrees,int rotation){
-        sensor=sensorDegrees;display=rotation;
+        sensor=sensorDegrees;
         if(retained==null||output==null)return null;
         Size[] sizes=map.getOutputSizes(SurfaceTexture.class);
         Size best=null;double score=Double.MAX_VALUE;
@@ -43,11 +43,7 @@ final class LivePreview implements TextureView.SurfaceTextureListener {
         float iw=turn?bufferH:bufferW,ih=turn?bufferW:bufferH;
         float scale=Math.max(vw/iw,vh/ih);
         Matrix mat=new Matrix();mat.setScale(bufferW*scale/vw,bufferH*scale/vh,vw/2f,vh/2f);
-        // Locked landscape normally has 0 or 180 degrees of relative sensor rotation.
-        if(turn){
-            mat.reset();mat.setScale(bufferW*scale/vw,bufferH*scale/vh,vw/2f,vh/2f);
-            mat.postRotate(rot,vw/2f,vh/2f);
-        } else if(rot!=0)mat.postRotate(rot,vw/2f,vh/2f);
+        if(rot!=0)mat.postRotate(rot,vw/2f,vh/2f);
         view.setTransform(mat);
     }
     @Override public void onSurfaceTextureAvailable(SurfaceTexture texture,int w,int h){
