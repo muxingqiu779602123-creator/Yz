@@ -1,7 +1,5 @@
 plugins { id 'com.android.application' }
-android {
-    namespace 'com.midashcam.app'
-    compileSdk 35
-    defaultConfig { applicationId 'com.midashcam.app.v53'; minSdk 29; targetSdk 35; versionCode 9; versionName '5.3' }
-    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+android { namespace 'com.xuanzhi.sleep'; compileSdk 35
+ defaultConfig { applicationId 'com.xuanzhi.sleep'; minSdk 29; targetSdk 34; versionCode 1; versionName '1.0' }
+ compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
