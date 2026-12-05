@@ -1,0 +1,154 @@
+package com.midashcam.app;
+
+import android.app.*;
+import android.content.*;
+import android.content.pm.ServiceInfo;
+import android.hardware.camera2.*;
+import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.MediaRecorder;
+import android.os.*;
+import android.util.Size;
+import android.util.Range;
+import android.view.Surface;
+import java.io.*;
+import java.util.*;
+
+public class RecorderService extends Service {
+    static final String START="com.midashcam.START", STOP="com.midashcam.STOP", LOCK="com.midashcam.LOCK";
+    static volatile String status="待机";
+    static volatile boolean active=false;
+    static volatile long startedAt=0;
+    static volatile int count=0;
+    private HandlerThread thread;
+    private Handler h;
+    private CameraDevice camera;
+    private CameraCaptureSession session;
+    private MediaRecorder recorder;
+    private PowerManager.WakeLock wake;
+    private File dir, current, pending, previous;
+    private boolean running, recording, protectCurrent, protectPending, audio;
+    private int width,height,bitrate,minutes,rotation;
+    private long cap, segmentBytes;
+    private static final int NOTIF=42;
+    private static final String CHANNEL="ride_recording";
+    @Override public void onCreate() {
+        super.onCreate(); thread=new HandlerThread("ride-camera"); thread.start(); h=new Handler(thread.getLooper());
+        NotificationManager nm=getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel(CHANNEL,"骑行录像",NotificationManager.IMPORTANCE_LOW));
+    }
+    @Override public int onStartCommand(Intent i,int flags,int id) {
+        if(i==null) { stopSelf(); return START_NOT_STICKY; }
+        String a=i.getAction();
+        if(START.equals(a)) {
+            if(active) return START_NOT_STICKY;
+            audio=i.getBooleanExtra("audio",false); active=true; status="正在启动相机"; count=0; startedAt=0;
+            try {
+                int type=ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+                if(audio) type|=ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                startForeground(NOTIF,notification(),type);
+            } catch(Exception e) { status="启动失败："+e.getMessage(); active=false; stopSelf(); return START_NOT_STICKY; }
+            final int quality=i.getIntExtra("quality",1080), min=i.getIntExtra("minutes",3), gb=i.getIntExtra("gb",10), rot=i.getIntExtra("rotation",0);
+            h.post(()->begin(quality,min,gb,rot));
+        } else if(STOP.equals(a)) h.post(()->finishAll("已停止录像"));
+        else if(LOCK.equals(a)) h.post(this::protect);
+        return START_NOT_STICKY;
+    }
+    private Notification notification() {
+        Intent open=new Intent(this,MainActivity.class);
+        PendingIntent pi=PendingIntent.getActivity(this,0,open,PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
+        PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,RecorderService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent lock=PendingIntent.getService(this,2,new Intent(this,RecorderService.class).setAction(LOCK),PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_record).setContentTitle("骑行记录仪 · 录像服务").setContentText(status).setContentIntent(pi).setOngoing(true).setOnlyAlertOnce(true).addAction(new Notification.Action.Builder(null,"锁定片段",lock).build()).addAction(new Notification.Action.Builder(null,"停止",stop).build()).build();
+    }
+    private void update(String s) { status=s; if(active) getSystemService(NotificationManager.class).notify(NOTIF,notification()); }
+    private void begin(int quality,int min,int gb,int rot) {
+        if(running) return; running=true; minutes=min; cap=gb*Clips.GB; rotation=rot; dir=Clips.dir(this);
+        try {
+            if(!dir.isDirectory()) throw new IOException("录像目录不可用");
+            PowerManager pm=getSystemService(PowerManager.class); wake=pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"MiDashcam:record"); wake.acquire();
+            CameraManager cm=getSystemService(CameraManager.class); String chosen=null; CameraCharacteristics cc=null;
+            for(String id:cm.getCameraIdList()) { CameraCharacteristics c=cm.getCameraCharacteristics(id); Integer facing=c.get(CameraCharacteristics.LENS_FACING); if(facing!=null&&facing==CameraCharacteristics.LENS_FACING_BACK) { chosen=id;cc=c;break; } }
+            if(chosen==null) throw new IOException("未找到后置摄像头");
+            StreamConfigurationMap map=cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            if(map==null) throw new IOException("相机配置不可用");
+            Size[] sizes=map.getOutputSizes(MediaRecorder.class);
+            Size preferred=new Size(quality==1080?1920:1280,quality); Size fallback=new Size(1280,720);
+            if(sizes==null) throw new IOException("不支持视频录制");
+            List<Size> list=Arrays.asList(sizes); Size actual=list.contains(preferred)?preferred:list.contains(fallback)?fallback:null;
+            if(actual==null) throw new IOException("设备没有所需的720p/1080p录像模式");
+            width=actual.getWidth();height=actual.getHeight();bitrate=height==1080?10_000_000:5_000_000;
+            segmentBytes=(long)(bitrate+(audio?128000:0))*60*minutes/8;
+            if(!Clips.reserve(dir,cap,segmentBytes+16*1024*1024L)) throw new IOException("空间不足；请导出或删除旧锁定视频");
+            Integer sensor=cc.get(CameraCharacteristics.SENSOR_ORIENTATION); int orientation=((sensor==null?90:sensor)-rotation+360)%360;
+            prepare(orientation);
+            final Range<Integer>[] ranges=cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+            cm.openCamera(chosen,new CameraDevice.StateCallback(){
+                @Override public void onOpened(CameraDevice c){ if(!running){c.close();return;}camera=c;configure(ranges); }
+                @Override public void onDisconnected(CameraDevice c){c.close();if(running)finishAll("摄像头已断开，录像停止");}
+                @Override public void onError(CameraDevice c,int error){c.close();if(running)finishAll("相机错误 "+error+"，录像停止");}
+            },h);
+            h.postDelayed(()->{if(running&&!recording)finishAll("相机启动超时");},15000);
+        } catch(Exception e){ finishAll("启动失败："+e.getMessage()); }
+    }
+    private void prepare(int orientation) throws IOException {
+        current=Clips.newPart(dir);
+        recorder=Build.VERSION.SDK_INT>=31?new MediaRecorder(this):new MediaRecorder();
+        if(audio) recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+        recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+        recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+        recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+        recorder.setVideoSize(width,height); recorder.setVideoFrameRate(30); recorder.setVideoEncodingBitRate(bitrate);
+        if(audio){recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);recorder.setAudioEncodingBitRate(128000);recorder.setAudioSamplingRate(44100);}
+        recorder.setOrientationHint(orientation); recorder.setOutputFile(current.getAbsolutePath()); recorder.setMaxFileSize(segmentBytes);
+        recorder.setOnInfoListener((r,what,extra)->{ if(h!=null) h.post(()->{if(running&&r==recorder)info(what);}); });
+        recorder.setOnErrorListener((r,what,extra)->{ if(h!=null) h.post(()->{if(running&&r==recorder)finishAll("编码器错误 "+what+"，录像停止");}); });
+        recorder.prepare();
+    }
+    private void configure(Range<Integer>[] ranges){
+        try {
+            Surface target=recorder.getSurface(); CaptureRequest.Builder b=camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD); b.addTarget(target);
+            if(ranges!=null) for(Range<Integer> r:ranges) if(r.getLower()==30&&r.getUpper()==30){b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,r);break;}
+            camera.createCaptureSession(Collections.singletonList(target),new CameraCaptureSession.StateCallback(){
+                @Override public void onConfigured(CameraCaptureSession s){
+                    if(!running){s.close();return;} session=s;
+                    try{s.setRepeatingRequest(b.build(),null,h);recorder.start();recording=true;startedAt=SystemClock.elapsedRealtime();update("录像中 · "+height+"p / 30fps目标");h.postDelayed(monitor,5000);}catch(Exception e){finishAll("录制失败："+e.getMessage());}
+                }
+                @Override public void onConfigureFailed(CameraCaptureSession s){s.close();if(running)finishAll("相机录像配置失败");}
+            },h);
+        }catch(Exception e){finishAll("相机配置失败："+e.getMessage());}
+    }
+    private final Runnable monitor=new Runnable(){public void run(){if(!running||!recording)return; if(!Clips.reserve(dir,cap,16*1024*1024L)){finishAll("录像空间不足，已停止以保护文件");return;}h.postDelayed(this,5000);}};
+    private void info(int what){
+        if(what==MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_APPROACHING){
+            if(pending!=null)return;
+            if(!Clips.reserve(dir,cap,segmentBytes+16*1024*1024L)){finishAll("空间不足，已停止以保护锁定视频");return;}
+            try{pending=Clips.newPart(dir);if(!pending.createNewFile())throw new IOException("无法创建下一片段");recorder.setNextOutputFile(pending);}
+            catch(Exception e){finishAll("切片准备失败："+e.getMessage());}
+        } else if(what==MediaRecorder.MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED){
+            if(pending==null){finishAll("切片状态异常，录像停止");return;}
+            previous=Clips.finish(current,protectCurrent); if(previous==null){finishAll("上一段文件保存失败");return;} count++;
+            current=pending; pending=null; protectCurrent=protectPending;protectPending=false;
+            update("录像中 · "+height+"p · 已保存 "+count+" 段");
+        } else if(what==MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED){finishAll("编码器达到文件限制，录像停止");}
+    }
+    private void protect(){
+        if(!running||!recording)return;
+        protectCurrent=true; protectPending=true;
+        if(previous!=null&&previous.exists())previous=Clips.lock(previous);
+        update("已标记保护当前及下一段；上一段如存在则尝试锁定");
+    }
+    private void finishAll(String message){
+        if(!running&&!active)return;running=false;h.removeCallbacks(monitor);
+        if(session!=null){try{session.stopRepeating();}catch(Exception ignored){}try{session.close();}catch(Exception ignored){}session=null;}
+        boolean valid=false;
+        if(recorder!=null){if(recording){try{recorder.stop();valid=true;}catch(Exception ignored){}}try{recorder.release();}catch(Exception ignored){}recorder=null;}
+        if(camera!=null){try{camera.close();}catch(Exception ignored){}camera=null;}
+        if(valid){if(Clips.finish(current,protectCurrent)!=null)count++;if(pending!=null&&pending.length()>0){if(Clips.finish(pending,protectPending)!=null)count++;}else if(pending!=null)pending.delete();}
+        else { if(current!=null&&current.length()==0)current.delete();if(pending!=null&&pending.length()==0)pending.delete();if(recording)message+="；最后片段可能损坏，保留.part"; }
+        current=null;pending=null;previous=null;recording=false;protectCurrent=false;protectPending=false;
+        if(wake!=null&&wake.isHeld())wake.release();wake=null;startedAt=0;status=message;active=false;
+        stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
+    }
+    @Override public void onDestroy(){if(h!=null){h.post(()->{if(running||active)finishAll("录像服务已结束");thread.quitSafely();});}super.onDestroy();}
+    @Override public IBinder onBind(Intent i){return null;}
+}
