@@ -22,7 +22,8 @@ public class MainActivity extends Activity {
     private boolean sleepMode=false,libraryOpen=false;
     private long lastTouch=0;
     private ClipGallery gallery;
-    private Spinner sleepDelay;
+    private Spinner sleepDelay,stabilization;
+    private TextView stabLabel;
     private LinearLayout topHud,leftHud,rightHud;
     private SpeedHud speedHud;
     private StandbyCamera standby;
@@ -92,6 +93,7 @@ public class MainActivity extends Activity {
         status=text("待机",14,WHITE);status.setMaxLines(2);topHud.addView(status);
         clock=text("00:00:00",18,WHITE);topHud.addView(clock);
         gpsStatus=text("GPS · 未定位",12,WHITE);topHud.addView(gpsStatus);
+        stabLabel=text("防抖：自动",12,WHITE);topHud.addView(stabLabel);
         storage=text("",11,MUTED);topHud.addView(storage);savedClips=text("",11,MUTED);topHud.addView(savedClips);
         place(topHud,-2,-2,Gravity.TOP|Gravity.LEFT,12,8);
         leftHud=stack();rightHud=stack();
@@ -116,6 +118,9 @@ public class MainActivity extends Activity {
         settingsPanel.addView(text("取景方向微调（默认自动）",14,MUTED));
         previewCorrection=spinner(new String[]{"自动 / 0°","顺时针 90°","180°","逆时针 90°"},Math.max(0,Math.min(3,p.getInt("previewCorrection",0))));settingsPanel.addView(previewCorrection);
         live.presentation(previewMode.getSelectedItemPosition()==0,90*previewCorrection.getSelectedItemPosition());
+        settingsPanel.addView(text("视频防抖（实际保存的视频）",14,MUTED));
+        stabilization=spinner(new String[]{"自动防抖（优先 EIS）","关闭防抖","仅光学防抖 OIS"},Math.max(0,Math.min(2,p.getInt("stabilization",0))));settingsPanel.addView(stabilization);
+        settingsPanel.addView(text("自动检测相机支持的模式。录像状态栏显示相机实际返回的防抖状态。电子防抖可能裁切画面，不能完全消除剧烈震动。",12,MUTED));
         settingsPanel.addView(text("分辨率 / 目标帧率",14,MUTED));quality=spinner(new String[]{"720p / 30fps","1080p / 30fps"},p.getInt("quality",1));settingsPanel.addView(quality);
         settingsPanel.addView(text("循环切片（按码率估算）",14,MUTED));minutes=spinner(new String[]{"约 15 秒","约 30 秒","约 1 分钟","约 3 分钟","约 5 分钟"},Math.min(4,p.getInt("minutes",2)));settingsPanel.addView(minutes);
         settingsPanel.addView(text("录像空间上限（包含锁定文件）",14,MUTED));quota=spinner(new String[]{"5 GiB","10 GiB","20 GiB","40 GiB"},p.getInt("quota",1));settingsPanel.addView(quota);
@@ -244,7 +249,7 @@ public class MainActivity extends Activity {
     }
     private void saveSettings(){
         live.presentation(previewMode.getSelectedItemPosition()==0,90*previewCorrection.getSelectedItemPosition());
-        getSharedPreferences("settings",MODE_PRIVATE).edit().putInt("sleepDelay",sleepDelay.getSelectedItemPosition()).putInt("previewMode",previewMode.getSelectedItemPosition()).putInt("previewCorrection",previewCorrection.getSelectedItemPosition()).apply();
+        getSharedPreferences("settings",MODE_PRIVATE).edit().putInt("stabilization",stabilization.getSelectedItemPosition()).putInt("sleepDelay",sleepDelay.getSelectedItemPosition()).putInt("previewMode",previewMode.getSelectedItemPosition()).putInt("previewCorrection",previewCorrection.getSelectedItemPosition()).apply();
         getSharedPreferences("settings",MODE_PRIVATE).edit().putInt("quality",quality.getSelectedItemPosition()).putInt("minutes",minutes.getSelectedItemPosition()).putInt("quota",quota.getSelectedItemPosition()).putBoolean("audio",audio.isChecked()).apply();
     }
     private int displayRotation(){
@@ -270,6 +275,7 @@ public class MainActivity extends Activity {
         if(resumed)updateOrientation();
         boolean active=RecorderService.active;setText(status,active?(RecorderService.startedAt>0?"● REC  "+RecorderService.status:"正在启动录像"):starting?"正在切换录像":"记录仪 · "+(standby.showing?"待机":standby.state));
         status.setTextColor(active?0xffff7777:WHITE);
+        setText(stabLabel,active?RecorderService.stabilizationStatus:new String[]{"防抖：自动（优先 EIS）","防抖：关闭","防抖：仅 OIS"}[stabilization.getSelectedItemPosition()]);
         long t=RecorderService.startedAt==0?0:(SystemClock.elapsedRealtime()-RecorderService.startedAt)/1000;
         setText(clock,String.format(Locale.US,"%02d:%02d:%02d",t/3600,t/60%60,t%60));
         setText(recordButton,active?"■":"●");
@@ -306,7 +312,7 @@ public class MainActivity extends Activity {
         saveSettings();
         live.orientation(displayRotation());LivePreview.visibility(true);
         int degrees=displayRotation();
-        Intent i=new Intent(this,RecorderService.class).setAction(RecorderService.START).putExtra("quality",new int[]{720,1080}[quality.getSelectedItemPosition()]).putExtra("seconds",new int[]{15,30,60,180,300}[minutes.getSelectedItemPosition()]).putExtra("gb",new int[]{5,10,20,40}[quota.getSelectedItemPosition()]).putExtra("audio",audio.isChecked()).putExtra("rotation",degrees);
+        Intent i=new Intent(this,RecorderService.class).setAction(RecorderService.START).putExtra("quality",new int[]{720,1080}[quality.getSelectedItemPosition()]).putExtra("seconds",new int[]{15,30,60,180,300}[minutes.getSelectedItemPosition()]).putExtra("gb",new int[]{5,10,20,40}[quota.getSelectedItemPosition()]).putExtra("audio",audio.isChecked()).putExtra("stabilization",stabilization.getSelectedItemPosition()).putExtra("rotation",degrees);
         starting=true;standby.stop(()->{if(!resumed||isFinishing()){starting=false;return;}try{startForegroundService(i);ui.postDelayed(()->{if(!RecorderService.active){starting=false;syncStandby();refresh();}},10000);}catch(Exception e){starting=false;Toast.makeText(this,"启动失败："+e.getMessage(),Toast.LENGTH_LONG).show();syncStandby();}});
     }
     private void action(String a){if(RecorderService.active)try{startService(new Intent(this,RecorderService.class).setAction(a));}catch(Exception e){Toast.makeText(this,e.getMessage(),Toast.LENGTH_LONG).show();}}

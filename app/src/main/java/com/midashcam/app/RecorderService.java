@@ -19,6 +19,62 @@ public class RecorderService extends Service {
     static volatile boolean active=false;
     static volatile long startedAt=0;
     static volatile int count=0;
+    static volatile String stabilizationStatus="防抖：待机";
+    private int stabilizationPreference;
+    private int eisMode=CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF;
+    private int oisMode=CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF;
+    private boolean eisAvailable,previewStabAvailable,oisAvailable;
+    private boolean eisKey,oisKey;
+    private boolean stabilizationFallback;
+    private long lastStabCheck;
+    private boolean captureConfirmed;
+    private void selectStabilization(CameraCharacteristics cc){
+        int[] e=cc.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
+        int[] o=cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+        eisKey=e!=null&&e.length>0;oisKey=o!=null&&o.length>0;
+        eisAvailable=contains(e,CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON);
+        previewStabAvailable=Build.VERSION.SDK_INT>=33&&contains(e,CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION);
+        oisAvailable=contains(o,CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
+        eisMode=0;oisMode=0;stabilizationFallback=false;captureConfirmed=false;lastStabCheck=0;
+        if(stabilizationPreference==1){stabilizationStatus="防抖：关闭";return;}
+        if(stabilizationPreference==2){
+            if(oisAvailable)oisMode=CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON;
+        }else if(eisAvailable)eisMode=CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON;
+        else if(previewStabAvailable)eisMode=CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION;
+        else if(oisAvailable)oisMode=CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON;
+        stabilizationStatus=eisMode!=0||oisMode!=0?"防抖：初始化中":"防抖：设备未提供所选模式";
+    }
+    private static boolean contains(int[] values,int value){if(values!=null)for(int v:values)if(v==value)return true;return false;}
+    private void applyStabilization(CaptureRequest.Builder b){
+        if(eisKey)b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,eisMode);
+        if(oisKey)b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,oisMode);
+    }
+    // Only use one independent stabilization mode at a time. Preserve recording if a mode fails.
+    private boolean downgradeStabilization(){
+        if(eisMode!=0){eisMode=0;oisMode=oisAvailable?CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON:0;}
+        else if(oisMode!=0)oisMode=0;
+        else return false;
+        stabilizationFallback=true;captureConfirmed=false;
+        stabilizationStatus=eisMode!=0||oisMode!=0?"防抖：备用模式初始化":"防抖：不兼容，已关闭";
+        return true;
+    }
+    private final CameraCaptureSession.CaptureCallback stabilizationResult=new CameraCaptureSession.CaptureCallback(){
+        @Override public void onCaptureCompleted(CameraCaptureSession cs,CaptureRequest req,TotalCaptureResult result){
+            if(!running||!recording||cs!=session)return;
+            long now=SystemClock.elapsedRealtime();
+            if(now-lastStabCheck<800)return;lastStabCheck=now;
+            Integer e=result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE);
+            Integer o=result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE);
+            String next;
+            if(e!=null&&e==CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION){next="防抖：EIS+预览 已启用";captureConfirmed=true;}
+            else if(e!=null&&e==CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON){next="防抖：EIS 已启用";captureConfirmed=true;}
+            else if(o!=null&&o==CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON){next="防抖：OIS 已启用";captureConfirmed=true;}
+            else if(eisMode==0&&oisMode==0){next=stabilizationPreference==1?"防抖：关闭":stabilizationFallback?"防抖：不兼容，已关闭":"防抖：设备未提供所选模式";}
+            else if(now-startedAt<5000&&!captureConfirmed){next="防抖：初始化中";}
+            else {next=e==null&&o==null?"防抖：设备未返回状态":"防抖：设备未确认启用";}
+            if(!next.equals(stabilizationStatus)){stabilizationStatus=next;getSystemService(NotificationManager.class).notify(NOTIF,notification());}
+        }
+    };
     private HandlerThread thread;
     private Handler h;
     private CameraDevice camera;
@@ -47,7 +103,7 @@ public class RecorderService extends Service {
         String a=i.getAction();
         if(START.equals(a)) {
             if(active) return START_NOT_STICKY;
-            audio=i.getBooleanExtra("audio",false); active=true; status="正在启动相机"; count=0; startedAt=0;
+            audio=i.getBooleanExtra("audio",false); stabilizationPreference=Math.max(0,Math.min(2,i.getIntExtra("stabilization",0))); stabilizationStatus="防抖：初始化中"; active=true; status="正在启动相机"; count=0; startedAt=0;
             try {
                 int type=ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
                 if(audio) type|=ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
@@ -64,7 +120,7 @@ public class RecorderService extends Service {
         PendingIntent pi=PendingIntent.getActivity(this,0,open,PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,RecorderService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE);
         PendingIntent lock=PendingIntent.getService(this,2,new Intent(this,RecorderService.class).setAction(LOCK),PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_record).setContentTitle("记录仪 · 录像服务").setContentText(status).setVisibility(Notification.VISIBILITY_PUBLIC).setWhen(startedAt>0?System.currentTimeMillis()-(SystemClock.elapsedRealtime()-startedAt):System.currentTimeMillis()).setUsesChronometer(startedAt>0).setShowWhen(startedAt>0).setContentIntent(pi).setOngoing(true).setOnlyAlertOnce(true).addAction(new Notification.Action.Builder(null,"锁定片段",lock).build()).addAction(new Notification.Action.Builder(null,"停止",stop).build()).build();
+        return new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_record).setContentTitle("记录仪 · 录像服务").setContentText(status+" · "+stabilizationStatus).setVisibility(Notification.VISIBILITY_PUBLIC).setWhen(startedAt>0?System.currentTimeMillis()-(SystemClock.elapsedRealtime()-startedAt):System.currentTimeMillis()).setUsesChronometer(startedAt>0).setShowWhen(startedAt>0).setContentIntent(pi).setOngoing(true).setOnlyAlertOnce(true).addAction(new Notification.Action.Builder(null,"锁定片段",lock).build()).addAction(new Notification.Action.Builder(null,"停止",stop).build()).build();
     }
     private void update(String s) { status=s; if(active) getSystemService(NotificationManager.class).notify(NOTIF,notification()); }
     private void begin(int quality,int min,int gb,int rot) {
@@ -86,6 +142,7 @@ public class RecorderService extends Service {
             segmentBytes=(long)(bitrate+(audio?128000:0))*Math.max(10,minutes)/8;
             if(!Clips.reserve(dir,cap,segmentBytes+16*1024*1024L)) throw new IOException("空间不足；请导出或删除旧锁定视频");
             Integer sensor=cc.get(CameraCharacteristics.SENSOR_ORIENTATION); int orientation=((sensor==null?90:sensor)-rotation+360)%360;
+            selectStabilization(cc);
             prepare(orientation);
             try { previewSurface=LivePreview.configure(map,sensor==null?90:sensor,rotation); } catch(RuntimeException ignored){ previewSurface=null; }
             if(previewSurface==null) LivePreview.state="设备取景输出不可用，尝试仅录像";
@@ -116,24 +173,34 @@ public class RecorderService extends Service {
         try {
             Surface target=recorder.getSurface(); CaptureRequest.Builder b=camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD); b.addTarget(target);
             if(ranges!=null) for(Range<Integer> r:ranges) if(r.getLower()==30&&r.getUpper()==30){b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,r);break;}
+            applyStabilization(b);
             ArrayList<Surface> outputs=new ArrayList<>(); outputs.add(target);
             final Surface configuredPreview=previewSurface;
             previewTarget=false;
             if(configuredPreview!=null){outputs.add(configuredPreview);if(LivePreview.showing()){b.addTarget(configuredPreview);previewTarget=true;}}
-            camera.createCaptureSession(outputs,new CameraCaptureSession.StateCallback(){
+            CameraCaptureSession.StateCallback callback=new CameraCaptureSession.StateCallback(){
                 @Override public void onConfigured(CameraCaptureSession s){
                     if(!running){s.close();return;} session=s;request=b;
-                    try{s.setRepeatingRequest(b.build(),null,h);recorder.start();recording=true;startedAt=SystemClock.elapsedRealtime();previewOn=previewTarget;updatePreviewTarget();update("录像中 · "+height+"p / 30fps目标");h.postDelayed(monitor,5000);}catch(Exception e){finishAll("录制失败："+e.getMessage());}
+                    try{s.setRepeatingRequest(b.build(),stabilizationResult,h);recorder.start();recording=true;startedAt=SystemClock.elapsedRealtime();previewOn=previewTarget;updatePreviewTarget();update("录像中 · "+height+"p / 30fps目标");h.postDelayed(monitor,5000);}catch(Exception e){finishAll("录制失败："+e.getMessage());}
                 }
                 @Override public void onConfigureFailed(CameraCaptureSession s){
                     s.close();if(!running)return;
                     if(configuredPreview!=null&&previewSurface==configuredPreview){
                         previewSurface=null;previewOn=false;LivePreview.state="双路取景不兼容，已切换为仅录像";configure(ranges);
-                    }else finishAll("相机录像配置失败");
+                    }else if(downgradeStabilization())configure(ranges);
+                    else finishAll("相机录像配置失败");
                 }
-            },h);
+            };
+            ArrayList<android.hardware.camera2.params.OutputConfiguration> outConfigs=new ArrayList<>();
+            for(Surface x:outputs)outConfigs.add(new android.hardware.camera2.params.OutputConfiguration(x));
+            android.hardware.camera2.params.SessionConfiguration config=new android.hardware.camera2.params.SessionConfiguration(android.hardware.camera2.params.SessionConfiguration.SESSION_REGULAR,outConfigs,command->h.post(command),callback);
+            CaptureRequest.Builder sessionParams=camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+            applyStabilization(sessionParams);
+            config.setSessionParameters(sessionParams.build());
+            camera.createCaptureSession(config);
         }catch(Exception e){
-            if(previewSurface!=null&&!recording){previewSurface=null;previewOn=false;LivePreview.state="双路取景不兼容，已切换为仅录像";configure(ranges);}
+            if(!recording&&downgradeStabilization())configure(ranges);
+            else if(previewSurface!=null&&!recording){previewSurface=null;previewOn=false;LivePreview.state="双路取景不兼容，已切换为仅录像";configure(ranges);}
             else finishAll("相机配置失败："+e.getMessage());
         }
     }
@@ -143,12 +210,12 @@ public class RecorderService extends Service {
         if(want==previewTarget)return;
         try{
             if(want)request.addTarget(previewSurface);else request.removeTarget(previewSurface);
-            session.setRepeatingRequest(request.build(),null,h);
+            session.setRepeatingRequest(request.build(),stabilizationResult,h);
             previewTarget=want;previewOn=want;
         }catch(Exception e){
             previewOn=false;LivePreview.state="取景切换失败；请检查录像状态";
             // Prefer preserving the encoder target even if the preview is unavailable.
-            try{request.removeTarget(previewSurface);session.setRepeatingRequest(request.build(),null,h);previewTarget=false;}
+            try{request.removeTarget(previewSurface);session.setRepeatingRequest(request.build(),stabilizationResult,h);previewTarget=false;}
             catch(Exception fatal){finishAll("相机输出切换失败，录像已停止");}
         }
     }
@@ -183,7 +250,7 @@ public class RecorderService extends Service {
         if(valid){if(Clips.finish(current,protectCurrent)!=null)count++;else message+="；最后片段未通过视频校验，保留原始文件";if(pending!=null&&pending.length()>0){if(Clips.finish(pending,protectPending)!=null)count++;}else if(pending!=null)pending.delete();}
         else { if(current!=null&&current.length()==0)current.delete();if(pending!=null&&pending.length()==0)pending.delete();if(recording)message+="；最后片段可能损坏，保留.part"; }
         current=null;pending=null;previous=null;recording=false;protectCurrent=false;protectPending=false;
-        if(wake!=null&&wake.isHeld())wake.release();wake=null;startedAt=0;status=message;active=false;
+        if(wake!=null&&wake.isHeld())wake.release();wake=null;startedAt=0;status=message;stabilizationStatus="防抖：待机";active=false;
         stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
     }
     @Override public void onDestroy(){if(instance==this)instance=null;if(h!=null){h.post(()->{if(running||active)finishAll("录像服务已结束");thread.quitSafely();});}super.onDestroy();}
