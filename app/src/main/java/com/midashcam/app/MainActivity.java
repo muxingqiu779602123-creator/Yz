@@ -48,6 +48,7 @@ public class MainActivity extends Activity {
     private Spinner quality,minutes,quota,previewMode,previewCorrection;
     private CheckBox audio;
     private boolean requestedStart=false,exporting=false,resumed=false,railHidden=false;
+    private boolean carPending=false,carStarting=false; private long carDeadline; private CheckBox carMode;
     private ReplayPanel replay;
     private volatile File[] cached=new File[0];
     private final java.util.concurrent.ExecutorService disk=java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -110,6 +111,11 @@ public class MainActivity extends Activity {
         place(recordControls,-2,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL,0,9);
         settingsPanel=stack();pad(settingsPanel);
         SharedPreferences p=getSharedPreferences("settings",MODE_PRIVATE);
+        carMode=new CheckBox(this);carMode.setText("车载模式：接入有线电源自动录像");carMode.setChecked(p.getBoolean(PowerWakeService.KEY,false));settingsPanel.addView(carMode);
+        carMode.setOnCheckedChangeListener((v,on)->{p.edit().putBoolean(PowerWakeService.KEY,on).remove("carSuppressed").apply();updateCarScreen();});
+        Button wakeButton=button("授权车载自动唤醒",CARD);settingsPanel.addView(wakeButton);
+        wakeButton.setOnClickListener(v->{saveSettings();try{startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));}catch(Exception ignored){}});
+        settingsPanel.addView(text("仅供专用旧手机。首次手动授权相机、通知，启用记录仪车载唤醒服务。服务只监听供电，不读取其他APP或操作手势。断电30秒后保存，恢复供电取消停止。安全锁屏、强行停止和厂商限制可能阻止自动启动。",12,MUTED));
         settingsPanel.addView(text("录像自动息屏提示",14,MUTED));
         sleepDelay=spinner(new String[]{"关闭自动息屏","15 秒","30 秒","60 秒","120 秒"},Math.max(0,Math.min(4,p.getInt("sleepDelay",2))));settingsPanel.addView(sleepDelay);
         settingsPanel.addView(text("黑屏仅保留红色录像标记和计时，轻点恢复。按电源键真正锁屏时由系统通知提示。",12,MUTED));
@@ -130,7 +136,28 @@ public class MainActivity extends Activity {
         recordButton.setOnClickListener(v->{if(RecorderService.active)action(RecorderService.STOP);else if(!starting)requestStart();});library.setOnClickListener(v->showLibrary());settingsButton.setOnClickListener(v->showSettings());
         buildSleepHud(root);
         Button backToGallery=button("全部录像",CARD);rail.addView(backToGallery);backToGallery.setOnClickListener(v->showLibrary());
-        applyOrientation();layoutRail();root.requestApplyInsets();lastTouch=SystemClock.elapsedRealtime();refresh();
+        applyOrientation();layoutRail();root.requestApplyInsets();lastTouch=SystemClock.elapsedRealtime();acceptCarIntent(getIntent());updateCarScreen();refresh();
+    }
+    @Override protected void onNewIntent(Intent i){super.onNewIntent(i);setIntent(i);acceptCarIntent(i);}
+    private void acceptCarIntent(Intent i){
+        if(!PowerWakeService.valid(this,i))return;
+        carPending=true;carDeadline=SystemClock.elapsedRealtime()+60000;setTurnScreenOn(true);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+    private void updateCarScreen(){
+        if(PowerWakeService.enabled(this)&&!PowerWakeService.wired(this)&&!RecorderService.active&&!starting)
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+    private void tryCarStart(){
+        if(!carPending)return;
+        if(!PowerWakeService.enabled(this)||!PowerWakeService.wired(this)||SystemClock.elapsedRealtime()>carDeadline){carPending=false;setTurnScreenOn(false);return;}
+        if(RecorderService.active){carPending=false;PowerWakeService.consume(this);return;}
+        if(!resumed||!hasWindowFocus()||starting||requestedStart||exporting||!LivePreview.ready()||libraryOpen||replay.showing())return;
+        if(!granted(Manifest.permission.CAMERA)||(audio.isChecked()&&!granted(Manifest.permission.RECORD_AUDIO))){
+            carPending=false;setTurnScreenOn(false);Toast.makeText(this,"请先手动授权并完成一次录像，再启用自动模式",Toast.LENGTH_LONG).show();return;
+        }
+        carPending=false;carStarting=true;PowerWakeService.consume(this);setTurnScreenOn(false);launch();
     }
     private void buildSleepHud(FrameLayout root){
         sleepHud=new FrameLayout(this);sleepHud.setBackgroundColor(0xff000000);sleepHud.setVisibility(View.GONE);sleepHud.setClickable(true);sleepHud.setContentDescription("录像进行中，点击恢复实时画面");
@@ -272,7 +299,7 @@ public class MainActivity extends Activity {
     private void setText(TextView view,String text){if(!text.contentEquals(view.getText()))view.setText(text);}
     private void refresh(){
         if(recordButton==null)return;
-        if(resumed)updateOrientation();
+        if(resumed){updateOrientation();updateCarScreen();tryCarStart();}
         boolean active=RecorderService.active;setText(status,active?(RecorderService.startedAt>0?"● REC  "+RecorderService.status:"正在启动录像"):starting?"正在切换录像":"记录仪 · "+(standby.showing?"待机":standby.state));
         status.setTextColor(active?0xffff7777:WHITE);
         setText(stabLabel,active?RecorderService.stabilizationStatus:new String[]{"防抖：自动（优先 EIS）","防抖：关闭","防抖：仅 OIS"}[stabilization.getSelectedItemPosition()]);
@@ -309,11 +336,12 @@ public class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int r,String[] p,int[] result){super.onRequestPermissionsResult(r,p,result);if(r==72||r==73){syncStandby();startGps();refresh();return;}if(r==71){requestedStart=false;if(granted(Manifest.permission.CAMERA)&&(!audio.isChecked()||granted(Manifest.permission.RECORD_AUDIO))){if(Build.VERSION.SDK_INT>=33&&!granted(Manifest.permission.POST_NOTIFICATIONS))new AlertDialog.Builder(this).setMessage("通知权限未开启，锁屏时可能看不到录制控制。建议授权后再使用。是否仍开始？").setPositiveButton("仍然开始",(d,w)->launch()).setNegativeButton("取消",null).show();else launch();}else Toast.makeText(this,"需要相机权限；若选择录音还需要麦克风权限",Toast.LENGTH_LONG).show();}}
     private void launch(){
+        final boolean fromCar=carStarting;carStarting=false;
         saveSettings();
         live.orientation(displayRotation());LivePreview.visibility(true);
         int degrees=displayRotation();
-        Intent i=new Intent(this,RecorderService.class).setAction(RecorderService.START).putExtra("quality",new int[]{720,1080}[quality.getSelectedItemPosition()]).putExtra("seconds",new int[]{15,30,60,180,300}[minutes.getSelectedItemPosition()]).putExtra("gb",new int[]{5,10,20,40}[quota.getSelectedItemPosition()]).putExtra("audio",audio.isChecked()).putExtra("stabilization",stabilization.getSelectedItemPosition()).putExtra("rotation",degrees);
-        starting=true;standby.stop(()->{if(!resumed||isFinishing()){starting=false;return;}try{startForegroundService(i);ui.postDelayed(()->{if(!RecorderService.active){starting=false;syncStandby();refresh();}},10000);}catch(Exception e){starting=false;Toast.makeText(this,"启动失败："+e.getMessage(),Toast.LENGTH_LONG).show();syncStandby();}});
+        Intent i=new Intent(this,RecorderService.class).setAction(RecorderService.START).putExtra("quality",new int[]{720,1080}[quality.getSelectedItemPosition()]).putExtra("seconds",new int[]{15,30,60,180,300}[minutes.getSelectedItemPosition()]).putExtra("gb",new int[]{5,10,20,40}[quota.getSelectedItemPosition()]).putExtra("audio",audio.isChecked()).putExtra("stabilization",stabilization.getSelectedItemPosition()).putExtra("rotation",degrees).putExtra("carStart",fromCar);
+        starting=true;standby.stop(()->{if(!resumed||isFinishing()||(fromCar&&!PowerWakeService.wired(this))){starting=false;return;}try{startForegroundService(i);ui.postDelayed(()->{if(!RecorderService.active){starting=false;syncStandby();refresh();}},10000);}catch(Exception e){starting=false;Toast.makeText(this,"启动失败："+e.getMessage(),Toast.LENGTH_LONG).show();syncStandby();}});
     }
     private void action(String a){if(RecorderService.active)try{startService(new Intent(this,RecorderService.class).setAction(a));}catch(Exception e){Toast.makeText(this,e.getMessage(),Toast.LENGTH_LONG).show();}}
     private void showLibrary(){
