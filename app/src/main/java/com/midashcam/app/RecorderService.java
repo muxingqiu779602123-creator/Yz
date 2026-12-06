@@ -88,7 +88,11 @@ public class RecorderService extends Service {
     static void previewChanged(){RecorderService x=instance;if(x!=null&&x.h!=null)x.h.post(x::updatePreviewTarget);}
     private PowerManager.WakeLock wake;
     private File dir, current, pending, previous;
-    private boolean running, recording, protectCurrent, protectPending, audio;
+    private boolean running, recording, protectCurrent, protectPending, audio, carManaged;
+    private boolean powerRegistered;
+    private final Runnable powerStop=()->{if(carManaged&&active&&!PowerWakeService.wired(this))finishAll("车辆断电，已保存录像");};
+    private final BroadcastReceiver carPowerReceiver=new BroadcastReceiver(){@Override public void onReceive(Context c,Intent i){if(h!=null)h.post(()->checkCarPower());}};
+    private void checkCarPower(){h.removeCallbacks(powerStop);if(carManaged&&active&&!PowerWakeService.wired(this)){update("车辆断电 · 30秒后保存");h.postDelayed(powerStop,30000);}else if(carManaged&&active&&recording)update("车辆供电 · 录像中");}
     private int width,height,bitrate,minutes,rotation;
     private long cap, segmentBytes;
     private static final int NOTIF=42;
@@ -97,12 +101,15 @@ public class RecorderService extends Service {
         super.onCreate(); instance=this; thread=new HandlerThread("ride-camera"); thread.start(); h=new Handler(thread.getLooper());
         NotificationManager nm=getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL,"骑行录像",NotificationManager.IMPORTANCE_LOW));
+        IntentFilter f=new IntentFilter();f.addAction(Intent.ACTION_POWER_CONNECTED);f.addAction(Intent.ACTION_POWER_DISCONNECTED);
+        if(Build.VERSION.SDK_INT>=33)registerReceiver(carPowerReceiver,f,Context.RECEIVER_NOT_EXPORTED);else registerReceiver(carPowerReceiver,f);powerRegistered=true;
     }
     @Override public int onStartCommand(Intent i,int flags,int id) {
         if(i==null) { stopSelf(); return START_NOT_STICKY; }
         String a=i.getAction();
         if(START.equals(a)) {
             if(active) return START_NOT_STICKY;
+            carManaged=i.getBooleanExtra("carStart",false)||(PowerWakeService.enabled(this)&&PowerWakeService.wired(this));
             audio=i.getBooleanExtra("audio",false); stabilizationPreference=Math.max(0,Math.min(2,i.getIntExtra("stabilization",0))); stabilizationStatus="防抖：初始化中"; active=true; status="正在启动相机"; count=0; startedAt=0;
             try {
                 int type=ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
@@ -110,8 +117,8 @@ public class RecorderService extends Service {
                 startForeground(NOTIF,notification(),type);
             } catch(Exception e) { status="启动失败："+e.getMessage(); active=false; stopSelf(); return START_NOT_STICKY; }
             final int quality=i.getIntExtra("quality",1080), min=i.getIntExtra("seconds",15), gb=i.getIntExtra("gb",10), rot=i.getIntExtra("rotation",0);
-            h.post(()->begin(quality,min,gb,rot));
-        } else if(STOP.equals(a)) h.post(()->finishAll("已停止录像"));
+            h.post(()->{begin(quality,min,gb,rot);checkCarPower();});
+        } else if(STOP.equals(a)) {PowerWakeService.suppress(this);h.post(()->finishAll("已停止录像"));}
         else if(LOCK.equals(a)) h.post(this::protect);
         return START_NOT_STICKY;
     }
@@ -240,7 +247,7 @@ public class RecorderService extends Service {
         update("已标记保护当前及下一段；上一段如存在则尝试锁定");
     }
     private void finishAll(String message){
-        if(!running&&!active)return;running=false;h.removeCallbacks(monitor);
+        if(!running&&!active)return;running=false;h.removeCallbacks(monitor);h.removeCallbacks(powerStop);
         if(session!=null){try{session.stopRepeating();}catch(Exception ignored){}}
         boolean valid=false;
         if(recorder!=null){if(recording){try{recorder.stop();valid=true;}catch(Exception ignored){}}try{recorder.release();}catch(Exception ignored){}recorder=null;}
@@ -253,6 +260,6 @@ public class RecorderService extends Service {
         if(wake!=null&&wake.isHeld())wake.release();wake=null;startedAt=0;status=message;stabilizationStatus="防抖：待机";active=false;
         stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
     }
-    @Override public void onDestroy(){if(instance==this)instance=null;if(h!=null){h.post(()->{if(running||active)finishAll("录像服务已结束");thread.quitSafely();});}super.onDestroy();}
+    @Override public void onDestroy(){if(powerRegistered){unregisterReceiver(carPowerReceiver);powerRegistered=false;}if(instance==this)instance=null;if(h!=null){h.post(()->{if(running||active)finishAll("录像服务已结束");thread.quitSafely();});}super.onDestroy();}
     @Override public IBinder onBind(Intent i){return null;}
 }
